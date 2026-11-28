@@ -134,6 +134,13 @@ They open the file directly (stop the server first):
 | `grafeno export --db F [-n NS]... [-o FILE]` | JSON Lines export (standard output by default).             |
 | `grafeno extract --db F -n NS` (`--all`, `--force`) | Reads new and changed texts and links what they mention; prints what waits for review. |
 | `grafeno import --db F FILE`              | Imports an export (`-` reads standard input), all or nothing; `--bulk` loads large exports in chunks. |
+| `grafeno vacuum --db F` (`--maximum`)     | Compacts the file and gives the space deletes freed back; `--maximum` also packs partly filled pages. A running server compacts itself: `POST /v1/storage/compact`. |
+| `grafeno storage stats --db F` (`--namespaces`) | What each table and the file take, free and fragmented space. |
+| `grafeno storage status --db F`           | The file, the work pending (space to give back, namespaces without dictionaries or a policy) and every migration. |
+| `grafeno storage plan --db F [options]`   | What `apply` would do, changing nothing. |
+| `grafeno storage apply --db F [options]`  | Backs the file up and migrates it in batches: `--encoding compressed\|json`, `--reindex-existing`, `--fulltext postings\|entries`, `--vector-links numbers\|ids`, `--indexing automatic\|hybrid\|manual`, `--verify`, `--compact` ([guide](../../docs/storage-migration.md)). |
+| `grafeno storage resume --db F`           | Runs an interrupted migration to its end. |
+| `grafeno storage verify --db F`           | Checks namespaces as a migration's last step does. |
 
 ```bash
 grafeno export --db memory.redb -o backup.jsonl

@@ -1132,7 +1132,7 @@ CREATE INDEX FOR (p:Person) ON (p.last, p.first);        // Person_last_first: s
 CREATE INDEX FOR ()-[r:rated]-() ON (r.stars);           // rated_stars: on edges
 CREATE INDEX named FOR (n:Person|Company) ON (n.name);   // over several labels
 CREATE FUZZY INDEX FOR (p:Person) ON (p.name);           // trigrams, for db.searchFuzzy
-SHOW INDEXES;                                             // name, label, property, unique, entries, fuzzy, on, key, kind, state
+SHOW INDEXES;                                             // name, label, property, unique, entries, fuzzy, on, key, kind, state, origin, uses
 SHOW NAMESPACES;                                          // name, nodes, edges, created_at, description (those the caller may read)
 SHOW CONSTRAINTS;
 DROP INDEX people_by_name;
@@ -1307,6 +1307,41 @@ that namespace, `ALTER` the namespace's `schema` privilege, `DROP` its
 /v1/namespaces/{ns}` need). In a cluster with several groups, it must be
 sent through a namespace of the group the named one belongs to (group 0
 for a new one).
+
+### Indexing policies
+
+A namespace's policy says which of its node properties get indexes
+without a `CREATE INDEX` (phase 6 of the storage roadmap):
+
+```text
+CREATE NAMESPACE shop OPTIONS {indexing: {mode: 'automatic'}};
+ALTER NAMESPACE docs SET INDEXING {mode: 'hybrid', exclude: ['raw'],
+  labels: {Doc: {properties: {title: ['fulltext'], year: ['range']}}}};
+ALTER NAMESPACE crm SET INDEXING {mode: 'manual'};
+```
+
+- **automatic**: when a write gives a label a property it has not had,
+  its first value decides: a string of up to 256 characters, a number or
+  a boolean get a property index (equality, ranges, prefixes); a longer
+  string a full-text index (`auto_Label_property_text`); lists, maps and
+  nulls none. At most 32 automatic indexes a label (`max_per_label`).
+- **manual**: none; indexes come from `CREATE INDEX` or the `indexes` of a
+  node write.
+- **hybrid**: automatic, with rules first: a rule for the label and
+  property, then an exclusion (`exclude`, for every label or one), then a
+  rule for the property in any label (`properties`), then the automatic
+  decision. A rule is a list of `exact`, `range`, `fulltext`, or `none`.
+- **default**: the database's setting: automatic for a server (`[indexing]
+  mode`), manual for the library. A namespace made by an earlier release
+  has no policy and stays manual until `grafeno storage apply --indexing`
+  gives it one.
+
+Automatic indexes are ordinary indexes named `auto_Label_property`:
+`SHOW INDEXES` shows `origin` `auto` and `uses` (the reads that used each
+since the server started); they are replicated, exported, dropped (a
+dropped one is not made again) and replaced by a `CREATE INDEX` of the
+same shape. Changing a policy never drops or builds indexes for what is
+already stored: `grafeno storage apply --indexing automatic` does.
 
 ### Aliases
 

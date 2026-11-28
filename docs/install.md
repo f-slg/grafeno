@@ -228,6 +228,12 @@ service and puts the copy back (what was written since is kept aside as
 `grafeno.before-rollback-<time>.redb`); installing the previous version
 starts it again.
 
+A database written by an earlier release keeps what it holds in the
+formats it was written in. [The storage migration guide](storage-migration.md)
+brings it up to the current ones (smaller and faster) with `grafeno
+storage apply`, and back; `packaging/scripts` wraps it for a systemd
+service, the Windows service and a container.
+
 ### Windows
 
 Run `grafeno-<version>-windows-x64-setup.exe` (it asks for administrator

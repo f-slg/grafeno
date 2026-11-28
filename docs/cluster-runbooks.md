@@ -150,6 +150,30 @@ From 0.4 to a version with hyperedges:
 (`a_member_of_the_version_before_holds_back_hyperedges_only`) runs this
 with a member that says it is 0.4.
 
+### Storage migrations
+
+The storage formats of this release (compressed binary records, full-text
+postings, vector links by number: [the migration guide](storage-migration.md))
+are physical: each member stores records its own way, and migrations are
+not replicated. A member that falls behind, though, receives a snapshot of
+a peer's file, which an earlier release refuses once it holds a new
+format. So, from a release before them:
+
+1. Roll the new release out as above, with the new formats off in every
+   member's settings (`[storage] compression = "off"`, `fulltext =
+   "entries"`, `vector_links = "ids"`).
+2. When every member runs it, remove those lines and restart the members
+   one at a time.
+3. Migrate one member at a time: stop it, run `grafeno storage apply`
+   (`packaging/scripts/storage-upgrade.sh` does it for a systemd
+   instance), start it, and wait until `grafeno cluster status` shows it
+   caught up before the next. `POST /v1/storage/migrations` is refused on
+   a member. Online compaction (`POST /v1/storage/compact`, `[maintenance]`)
+   runs on each member on its own.
+
+Going back to an earlier release means leaving the formats on every
+member first (the guide's "Going back"), then rolling the release back.
+
 ## The drill
 
 `packaging/compose/drill.sh` runs every runbook above on the compose

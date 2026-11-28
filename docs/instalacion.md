@@ -234,6 +234,12 @@ servicio y restaura la copia (lo escrito desde entonces se guarda aparte
 como `grafeno.before-rollback-<momento>.redb`); instalar la versión anterior
 lo vuelve a iniciar.
 
+Una base escrita por una versión anterior guarda lo que tiene en los
+formatos en que se escribió. [La guía de migración del almacenamiento](migracion-almacenamiento.md)
+la lleva a los actuales (más pequeños y rápidos) con `grafeno storage
+apply`, y de vuelta; `packaging/scripts` lo envuelve para un servicio de
+systemd, el servicio de Windows y un contenedor.
+
 ### Windows
 
 Ejecuta `grafeno-<version>-windows-x64-setup.exe` (pide permisos de

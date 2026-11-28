@@ -14,6 +14,14 @@ upgraded in place, with a copy kept first.
 
 ## Unreleased
 
+- **Added**: the storage migration guide (`docs/storage-migration.md`,
+  `docs/migracion-almacenamiento.md`): what changed, how to look, plan,
+  apply, resume and verify, going back, containers and clusters. Scripts
+  in `packaging/scripts` wrap `grafeno storage apply` for a systemd
+  service (`storage-upgrade.sh`), the Windows service
+  (`storage-upgrade.ps1`) and a container or Compose service
+  (`storage-upgrade-container.sh`): they show the plan, stop the service,
+  migrate (with a copy kept first) and start it again.
 - **Added**: online compaction. A running server gives the space that
   deletes freed back to the system without stopping: `POST
   /v1/storage/compact` (owners) compacts now, and `[maintenance] compact =

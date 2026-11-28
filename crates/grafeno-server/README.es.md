@@ -137,6 +137,13 @@ Abren el archivo directamente (detén antes el servidor):
 | `grafeno export --db F [-n NS]... [-o FILE]` | Exportación JSON Lines (salida estándar por defecto).       |
 | `grafeno extract --db F -n NS` (`--all`, `--force`) | Lee los textos nuevos y modificados y enlaza lo que mencionan; imprime lo que espera revisión. |
 | `grafeno import --db F FILE`              | Importa una exportación (`-` lee la entrada estándar), todo o nada; `--bulk` carga exportaciones grandes por tramos. |
+| `grafeno vacuum --db F` (`--maximum`)     | Compacta el archivo y devuelve el espacio que liberaron los borrados; `--maximum` también junta las páginas a medio llenar. Un servidor en marcha se compacta solo: `POST /v1/storage/compact`. |
+| `grafeno storage stats --db F` (`--namespaces`) | Lo que ocupan cada tabla y el archivo, el espacio libre y el fragmentado. |
+| `grafeno storage status --db F`           | El archivo, el trabajo pendiente (espacio que devolver, namespaces sin diccionarios o sin política) y cada migración. |
+| `grafeno storage plan --db F [opciones]`  | Lo que haría `apply`, sin cambiar nada. |
+| `grafeno storage apply --db F [opciones]` | Copia el archivo y lo migra por lotes: `--encoding compressed\|json`, `--reindex-existing`, `--fulltext postings\|entries`, `--vector-links numbers\|ids`, `--indexing automatic\|hybrid\|manual`, `--verify`, `--compact` ([guía](../../docs/migracion-almacenamiento.md)). |
+| `grafeno storage resume --db F`           | Termina una migración interrumpida. |
+| `grafeno storage verify --db F`           | Comprueba los namespaces como lo hace el último paso de una migración. |
 
 ```bash
 grafeno export --db memory.redb -o backup.jsonl
