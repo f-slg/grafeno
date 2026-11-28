@@ -1,7 +1,7 @@
 # Storage and indexing optimization
 
 **Status: approved on 2026-11-26, with the answers proposed in
-[section 14](#14-questions-for-approval); phases 1 to 11 done, phase 13 next (phase 12 waits on its measurements, Q6).** This
+[section 14](#14-questions-for-approval); phases 1 to 11 and 13 done, phase 14 next (phase 12 waits on its measurements, Q6).** This
 document is its source of truth: every step done or left is recorded
 here, in [Progress](#progress), as the work goes on.
 
@@ -656,7 +656,7 @@ with its tests and benchmarks green and this document updated.
 - 12.2 Every table's keys; a full rewrite through the migration.
 - Depends on: 5–10 measured. Go/no-go recorded here.
 
-### Phase 13 — Whole validation (P1, M)
+### Phase 13 — Whole validation (P1, M) — done
 
 - The phase-1 suite on every configuration of section 11; equivalence of
   every fixture; crash and interruption tests of migrations and
@@ -969,5 +969,9 @@ The initiative is complete when, measured against the phase-1 baseline:
 | 2026-11-28 | 11.3 Compaction after a migration | done (phase 4) | `grafeno storage apply --compact` |
 | 2026-11-28 | Phase 11 acceptance | done | `crates/grafeno/tests/online_compaction.rs`: the file at most a tenth larger than a `vacuum` of it closed afterwards; three readers and a writer through a compaction, none failing, every write there; a read left open stops it at its time limit, without an error. `crash.rs` `online_compactions_survive_being_killed`: killed six times during compactions, reopened whole. `crates/grafeno/examples/online_compaction.rs` (`docs/data/online_compaction.csv`), 200,000 nodes, three of four namespaces dropped, four readers and a writer: 272.0 → 57.3 MiB in 0.4 s, one or two passes, the longest 335–440 ms; no request failed, the ones that came during a pass waited for it (at most 0.45 s); a `vacuum` of the closed file afterwards gave nothing more (57.3 MiB). Found: the next commit after a compaction finds no free page and redb grows the file by its allocation step (here back to 114.5 MiB), space the file reuses; and a backup is smaller than a compacted file (37 against 48 MiB in a probe), since it writes every table afresh |
 | | Phase 12 | waits | names as numbers in keys: decided only after measuring (Q6); what is left in keys is in 10.3's numbers |
-| | Phase 13 | next | whole validation |
-| | Phases 12–14 | pending | |
+| 2026-11-28 | 13.1 The suite, phase 1 against everything | done | the build of phase 1 and this one with every default, twice each in one session, then automatic indexing and compression off once each; every run matches every fixture (`docs/benchmarks.md`, "Whole validation", `docs/data/final_*.csv`): stored 21–47% lower on every dataset (catalog 341.8 → 229.3 MiB, graph 339.1 → 179.3), after `vacuum` 266.3 against 384.4 MiB for the catalog; loads up to 35% faster; reads through many records 10–24% faster; a lookup by code +5 µs and node text search +13%, the decompression D18 accepted |
+| 2026-11-28 | 13.2 Every layout fixture migrated | done | `tests/upgrade.rs` `every_past_layout_migrates_to_the_new_formats_and_back`: layouts 1–18 open, upgrade, migrate to compressed binary records, full-text postings and vector links by number, and back to JSON, entries and ids, each step answering every check of the upgrade test with the same digests, ending at layout 18 |
+| 2026-11-28 | 13.3 Crashes and interruptions | done | `crash.rs`: imports, rebuilds and drops, upgrades, migrations (resumed to the end with the same digest) and online compactions, each killed at random points; the whole suite green |
+| 2026-11-28 | 13.4 Acceptance (section 13) | reviewed | met: redb 5 the only store; BM25, HNSW and GQ unchanged (every fixture); a server's new namespaces automatic, every mode with tested precedence; compression on by default, adaptive, lossless, versioned, old records readable; smaller storage and cheaper loads with the numbers in `docs/benchmarks.md` and `docs/data/`; the official tool (`grafeno storage plan/apply/resume/verify/status`: dry run, registry, checkpoints, resume, verification, reports, backup, documented way back, idempotent); compaction gives back what `vacuum` would; every decision recorded here. Not covered: a cluster of members on different releases is not tested, and nothing refuses a new format before every member reads it (the guides tell an operator to keep `compression = "off"`, `fulltext = "entries"` and `vector_links = "ids"` until every member runs this release); peak memory, write amplification and recovery time after a crash are not measured |
+| | Phase 14 | next | documentation, scripts and release |
+| | Phases 12, 14 | pending | |

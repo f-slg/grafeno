@@ -527,3 +527,83 @@ fn a_snapshot_brings_its_own_layout() {
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&backup).unwrap();
 }
+
+/// Phase 13 of the storage roadmap: a copy of every past layout, upgraded,
+/// migrated to every format this release writes (compressed binary
+/// records, full-text postings, vector links by number) and back, answers
+/// the same at each step, with the same digest, and ends at the layout an
+/// earlier release reads.
+#[test]
+fn every_past_layout_migrates_to_the_new_formats_and_back() {
+    let exclusive = grafeno::RunControl {
+        exclusive: true,
+        ..grafeno::RunControl::default()
+    };
+    for version in 1..=18 {
+        let path = fixture(version);
+        let db = Grafeno::open_with(
+            &path,
+            &grafeno::OpenOptions {
+                copy_before_upgrade: false,
+                ..grafeno::OpenOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let digests = |db: &Grafeno| -> Vec<grafeno::NamespaceDigest> {
+            let read = db.begin_read().unwrap();
+            ["fixture", "other"]
+                .iter()
+                .map(|ns| read.namespace_digest(ns).unwrap())
+                .collect()
+        };
+        let before = digests(&db);
+        let forward = db
+            .plan_migration(&grafeno::MigrationOptions {
+                encoding: Some(grafeno::Encoding::Compressed),
+                reindex: true,
+                verify: true,
+                fulltext: Some(grafeno::FulltextFormat::Postings),
+                vector_links: Some(grafeno::LinkFormat::Numbers),
+                ..grafeno::MigrationOptions::default()
+            })
+            .unwrap();
+        db.start_migration(&forward).unwrap();
+        let done = db.run_migration(&forward.id, &exclusive).unwrap();
+        assert_eq!(
+            done.state,
+            grafeno::MigrationState::Completed,
+            "v{version}: {done:?}"
+        );
+        verify(&db, version);
+        assert_eq!(digests(&db), before, "v{version}");
+        let new_layout = db.layout().unwrap();
+        assert!(
+            new_layout >= grafeno::POSTINGS_LAYOUT,
+            "v{version}: {new_layout}"
+        );
+
+        db.set_compression(grafeno::Compression::Off);
+        let back = db
+            .plan_migration(&grafeno::MigrationOptions {
+                encoding: Some(grafeno::Encoding::Json),
+                reindex: true,
+                verify: true,
+                fulltext: Some(grafeno::FulltextFormat::Entries),
+                vector_links: Some(grafeno::LinkFormat::Ids),
+                ..grafeno::MigrationOptions::default()
+            })
+            .unwrap();
+        db.start_migration(&back).unwrap();
+        let done = db.run_migration(&back.id, &exclusive).unwrap();
+        assert_eq!(
+            done.state,
+            grafeno::MigrationState::Completed,
+            "v{version}: {done:?}"
+        );
+        verify(&db, version);
+        assert_eq!(digests(&db), before, "v{version}");
+        assert_eq!(db.layout().unwrap(), grafeno::BASE_LAYOUT, "v{version}");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}

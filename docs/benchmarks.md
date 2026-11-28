@@ -1974,6 +1974,57 @@ in `docs/data/compression.csv`, against the redb 5 run of
 The other operations are within ±5% (full list in the CSV). Reads that
 go through many records pay for decompressing each one: 8–12%.
 
+## Whole validation (phase 13)
+
+The storage suite on the build of phase 1 (redb 4.4, JSON, no
+compression; `83098eb`) and on this one with every default (compressed
+binary records, full-text postings, vector links by number, redb 5),
+twice each in one session, then this build with automatic indexing and
+with compression off, once each. Every run matches every fixture: rows,
+order, BM25 scores, vector results and recall@10, traversals, palaces,
+memories (`docs/data/final_phase1.csv`, `final_phase1_b.csv`,
+`final_everything.csv`, `final_everything_b.csv`, `final_automatic.csv`,
+`final_compression_off.csv`).
+
+| dataset | stored MiB phase 1 | everything | after `vacuum` phase 1 | everything | load s phase 1 | everything |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| catalog (100,000) | 341.8 | 229.3 | 384.4 | 266.3 | 57.6–62.9 | 56.7–59.7 |
+| documents (20,000) | 488.1 | 385.9 | 618.0 | 457.7 | 64.6–65.5 | 42.3–42.4 |
+| rows (300,000) | 162.2 | 94.0 | 177.9 | 106.1 | 8.5 | 6.8 |
+| graph (550,000) | 339.1 | 179.3 | 376.8 | 203.7 | 12.5–12.8 | 10.8 |
+| hyperedges (70,000) | 39.0 | 26.8 | 42.8 | 30.2 | 4.6 | 4.0 |
+| memory (10,000) | 21.3 | 13.2 | 23.7 | 15.2 | 46.6–47.9 | 45.8–46.2 |
+
+| dataset | operation | p50 ms phase 1 | everything |
+| --- | --- | ---: | ---: |
+| catalog | lookup by code (index) | 0.042–0.043 | 0.048 |
+| catalog | full-text search, 10 | 33.2–33.5 | 28.2–30.9 |
+| catalog | vector search, 10 | 0.82–0.86 | 0.75–1.00 |
+| catalog | two hops up the hierarchy | 0.050 | 0.052–0.053 |
+| catalog | write a node | 1.13–1.18 | 1.16–1.19 |
+| documents | full-text search, 10 | 2.37–2.40 | 2.40–2.44 |
+| documents | node text search (BM25), 10 | 1.28–1.29 | 1.44–1.46 |
+| documents | read a document by number | 0.039–0.040 | 0.037–0.038 |
+| rows | an order by number | 0.029–0.033 | 0.027 |
+| rows | a country's latest 20 | 7.3–8.4 | 6.7–6.8 |
+| rows | unindexed filter, count | 104.4–113.2 | 96.6–98.7 |
+| graph | neighbors of a node | 0.100–0.105 | 0.088–0.089 |
+| graph | two hops, count | 11.7 | 8.9 |
+| graph | write a node | 1.08–1.10 | 1.12–1.13 |
+| memory | context of a question | 5.7–5.8 | 5.8–6.0 |
+| memory | enter a room | 22.9–23.7 | 21.3 |
+| memory | remember | 1.28–1.33 | 1.32–1.33 |
+
+Stored bytes are 21–47% lower on every dataset, and loads up to 35%
+faster. Reads that go through many records are 10–24% faster; two
+lookups pay for decompressing one record (catalog lookup +5 µs, node
+text search +13%), as recorded when compression became the default (D18).
+With automatic indexing the unindexed count takes 0.12 ms and two hops in
+the graph 0.27 ms, for rows loaded in 14.0 s and stored in 150.6 MiB (its
+cost, measured in phase 6). With compression off, records stay JSON and
+take what they took in phase 1; the full-text postings and the vector
+links still save space (catalog 294.3 MiB, documents 449.0 MiB).
+
 ## Online compaction (phase 11)
 
 `crates/grafeno/examples/online_compaction.rs`
