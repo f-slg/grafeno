@@ -52,6 +52,8 @@ pub struct ServerSettings {
     pub audit: grafeno::AuditRetention,
     /// Work that runs from the change log.
     pub background: crate::events::BackgroundConfig,
+    /// Compaction of the open file (phase 11).
+    pub maintenance: crate::config::MaintenanceConfig,
     /// Membership of a cluster, if this server is a member.
     pub cluster: Option<crate::cluster::ClusterConfig>,
     /// Sessions and lockouts.
@@ -120,6 +122,7 @@ impl ServerSettings {
             transactions: config.transactions.settings(),
             audit: config.audit.retention(),
             background: config.background.clone(),
+            maintenance: config.maintenance.clone(),
             cluster: config.cluster.clone(),
             auth: config.auth.config(),
         }
@@ -201,6 +204,7 @@ impl ServerSettings {
                 "lockout_secs": self.auth.lockout.window.as_secs(),
             },
             "background": self.background,
+            "maintenance": self.maintenance,
             "cluster": cluster,
         })
     }
@@ -218,6 +222,7 @@ pub fn run(
     settings: ServerSettings,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    settings.maintenance.window()?;
     let db = Arc::new(settings.open()?);
     grafeno_query::set_parallelism(settings.scan_threads);
     db.set_durability(settings.durability);
@@ -227,6 +232,7 @@ pub fn run(
     let mut state = AppState::with_writer(db.clone(), settings.token.as_deref(), settings.writer)
         .with_token_file(settings.token_file.clone())
         .with_background(settings.background.clone())
+        .with_maintenance(settings.maintenance.clone())
         .with_transactions(settings.transactions)
         .with_import_chunk(settings.import_chunk)
         .with_limits(settings.limits.clone())

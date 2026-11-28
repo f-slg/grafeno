@@ -683,6 +683,21 @@ every member runs this release):
 grafeno storage apply --config /etc/grafeno/grafeno.toml --vector-links ids --verify
 ```
 
+A running server also compacts its file without stopping: `POST
+/v1/storage/compact` (owners) compacts it now, and a maintenance window
+does it on its own when enough would come back. A pass holds the database
+for a moment (under half a second on a file of 272 MiB): requests that
+come meanwhile wait for it, none fails.
+
+```toml
+[maintenance]
+compact = "window"        # off by default
+window = "03:00-05:00"    # UTC; it may run past midnight
+min_free_mib = 256        # only when at least this much would come back
+min_free_percent = 25     # and at least this share of the file
+max_secs = 600            # no pass starts after this long
+```
+
 A running server also
 plans and runs migrations at `/v1/storage/migrations` (owners), through
 its writer, between other writes. On a cluster, migrate each member's file

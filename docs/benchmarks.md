@@ -1974,6 +1974,26 @@ in `docs/data/compression.csv`, against the redb 5 run of
 The other operations are within ±5% (full list in the CSV). Reads that
 go through many records pay for decompressing each one: 8–12%.
 
+## Online compaction (phase 11)
+
+`crates/grafeno/examples/online_compaction.rs`
+(`docs/data/online_compaction.csv`): 200,000 nodes with texts in four
+namespaces, three of them dropped, compacted while four readers (a page of
+nodes and a text search each) and a writer keep going, twice:
+
+| | first run | second |
+| --- | ---: | ---: |
+| file before | 272.0 MiB | 272.0 MiB |
+| file after | 57.3 MiB | 57.3 MiB |
+| passes, longest | 2, 335 ms | 1, 402 ms |
+| requests failed | 0 | 0 |
+| longest wait of a request during a pass | 383.6 ms | 413.8 ms |
+| a `vacuum` of the closed file afterwards | 57.3 MiB | 57.3 MiB |
+
+A pass holds the database: what starts meanwhile waits for it, then goes
+on. The next commit finds no free page and redb grows the file by its
+allocation step, space the file reuses afterwards.
+
 ## Binary records (phase 8)
 
 Measured first with `crates/grafeno/examples/property_encodings.rs`

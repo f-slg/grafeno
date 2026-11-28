@@ -77,7 +77,143 @@ pub struct Vacuumed {
     pub after: u64,
 }
 
+/// What [`Grafeno::compact_online`] did (phase 11 of the storage roadmap).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Compaction {
+    /// The file's length before and after (`None` in memory).
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+    /// Passes that moved pages.
+    pub passes: u32,
+    /// Nothing was left to move.
+    pub finished: bool,
+    /// The longest a pass held the database: what a request that came
+    /// meanwhile waited at most, in milliseconds.
+    pub longest_pass_ms: u64,
+    /// The whole run, in milliseconds.
+    pub millis: u64,
+    /// Why it stopped before the end: the time limit, or transactions that
+    /// stayed open past it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+}
+
+/// How long a pass of [`Grafeno::compact_online`] holds the database
+/// waiting for the transactions under way to end.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How [`Grafeno::compact_online`] runs.
+#[derive(Clone, Copy, Debug)]
+pub struct CompactOptions {
+    /// Also pack the entries of partly filled pages (redb's
+    /// `CompactionMode::Maximum`, as `vacuum --maximum`).
+    pub maximum: bool,
+    /// No pass starts after this long; a pass under way ends.
+    pub time_limit: std::time::Duration,
+}
+
+impl Default for CompactOptions {
+    fn default() -> Self {
+        Self {
+            maximum: false,
+            time_limit: std::time::Duration::from_secs(600),
+        }
+    }
+}
+
 impl Grafeno {
+    /// Compacts the open database in place, as [`Grafeno::vacuum`] does a
+    /// closed file: pass by pass, each holding the database alone, so that
+    /// transactions starting meanwhile wait for the pass to end instead of
+    /// failing, and run between passes. A pass needs no transaction open:
+    /// while one is (a long read), it waits and tries again, up to the time
+    /// limit. Each pass leaves a valid file; an interrupted run leaves it
+    /// partly compacted. Unflushed commits are made durable first.
+    pub fn compact_online(&self, options: &CompactOptions) -> Result<Compaction> {
+        let started = std::time::Instant::now();
+        let length = || {
+            self.path
+                .as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+        };
+        let mut report = Compaction {
+            before: length(),
+            ..Compaction::default()
+        };
+        if self.path.is_none() {
+            report.finished = true;
+            return Ok(report);
+        }
+        self.flush()?;
+        let mode = if options.maximum {
+            redb::CompactionMode::Maximum
+        } else {
+            redb::CompactionMode::Balanced
+        };
+        let deadline = started + options.time_limit;
+        'run: loop {
+            if std::time::Instant::now() >= deadline {
+                report.stopped = Some(if report.passes == 0 {
+                    "transactions stayed open past the time limit".into()
+                } else {
+                    "the time limit".into()
+                });
+                break;
+            }
+            // One pass per hold of the database. Holding it, no transaction
+            // starts, so those under way end and the pass can run; if they
+            // do not within a while (one may need the database to finish),
+            // the hold ends and they go on before the next try.
+            let pass = std::time::Instant::now();
+            let drained = pass + DRAIN.min(deadline.saturating_duration_since(pass));
+            let outcome = {
+                let mut database = self.raw().exclusive();
+                loop {
+                    match database.compact(mode) {
+                        Err(redb::CompactionError::TransactionInProgress)
+                            if std::time::Instant::now() < drained =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        other => break other,
+                    }
+                }
+            };
+            let held = pass.elapsed().as_millis() as u64;
+            report.longest_pass_ms = report.longest_pass_ms.max(held);
+            match outcome {
+                Ok(true) => report.passes += 1,
+                Ok(false) => {
+                    report.finished = true;
+                    break 'run;
+                }
+                Err(redb::CompactionError::TransactionInProgress) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(Error::Storage(error.to_string())),
+            }
+        }
+        report.after = length();
+        report.millis = started.elapsed().as_millis() as u64;
+        *self
+            .shared
+            .last_compaction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((grafeno_core::Timestamp::now(), report.clone()));
+        Ok(report)
+    }
+
+    /// The last online compaction of this process, and when it ended.
+    pub fn last_compaction(&self) -> Option<(grafeno_core::Timestamp, Compaction)> {
+        self.shared
+            .last_compaction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Compacts the database file at `path` in place: the pages freed by
     /// deletes and rewrites go back to the system, and the pages that are
     /// left are packed. Nothing in the data changes. The file must not be

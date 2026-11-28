@@ -39,7 +39,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use grafeno_core::{Error, NodeId, Result};
-use redb::{Database, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
 use crate::Hit;
@@ -969,7 +969,11 @@ const PLAN_MAX: usize = 4_096;
 /// space's new vectors are planned on a read snapshot of `database` (what
 /// this transaction started from) when there are several, else linked one
 /// by one.
-pub(crate) fn flush(tx: &WriteTransaction, cache: &mut Cache, database: &Database) -> Result<()> {
+pub(crate) fn flush(
+    tx: &WriteTransaction,
+    cache: &mut Cache,
+    database: &crate::db::Gate,
+) -> Result<()> {
     if cache.pending.is_empty() {
         return Ok(());
     }
@@ -1088,7 +1092,7 @@ fn prune_from(
 fn plan_and_apply(
     tx: &WriteTransaction,
     cache: &mut Cache,
-    database: &Database,
+    database: &crate::db::Gate,
     space: &str,
     items: &[(u128, Arc<[f32]>)],
 ) -> Result<()> {

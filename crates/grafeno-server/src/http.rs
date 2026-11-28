@@ -70,6 +70,8 @@ pub struct AppState {
     pub events: Arc<crate::events::Events>,
     /// Work that runs from the change log.
     pub background: crate::events::BackgroundConfig,
+    /// Compaction of the open file in a window (phase 11).
+    pub maintenance: crate::config::MaintenanceConfig,
     pub runners: Arc<std::sync::Mutex<Vec<crate::events::RunnerStatus>>>,
     /// The cluster group this state serves (0 on a single server).
     pub group: u64,
@@ -346,6 +348,7 @@ impl AppState {
             metrics: Arc::default(),
             import_chunk: IMPORT_CHUNK,
             background: crate::events::BackgroundConfig::default(),
+            maintenance: crate::config::MaintenanceConfig::default(),
             runners: Arc::default(),
             group: 0,
             groups: Arc::default(),
@@ -418,6 +421,11 @@ impl AppState {
 
     pub fn with_background(mut self, background: crate::events::BackgroundConfig) -> Self {
         self.background = background;
+        self
+    }
+
+    pub fn with_maintenance(mut self, maintenance: crate::config::MaintenanceConfig) -> Self {
+        self.maintenance = maintenance;
         self
     }
 
@@ -853,6 +861,7 @@ pub fn router_with(state: AppState, options: &Options) -> Router {
         .route("/{ns}/summaries", post(summaries))
         .route("/metrics", get(metrics))
         .route("/storage", get(storage_usage))
+        .route("/storage/compact", post(storage_compact))
         .route(
             "/storage/migrations",
             get(storage_migrations).post(start_storage_migration),
@@ -3475,6 +3484,9 @@ pub struct StorageReport {
     /// Whether writes compress values, and the dictionaries they use.
     pub compression: grafeno::Compression,
     pub dictionaries: Vec<grafeno::DictionaryInfo>,
+    /// The last online compaction of this process, and when it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_compaction: Option<(grafeno::Timestamp, grafeno::Compaction)>,
 }
 
 /// The storage report of `db`, with every namespace's records if asked.
@@ -3496,6 +3508,7 @@ pub fn storage_report(db: &Grafeno, namespaces: bool) -> grafeno::Result<Storage
         pending,
         compression: db.compression(),
         dictionaries: db.dictionaries()?,
+        last_compaction: db.last_compaction(),
     })
 }
 
@@ -3589,6 +3602,40 @@ async fn storage_usage(
         .await
         .map_err(crate::http::joined)??;
     Ok(Json(report))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CompactInput {
+    /// Also pack partly filled pages.
+    #[serde(default)]
+    maximum: bool,
+    /// No pass starts after this long (600 seconds).
+    #[serde(default)]
+    max_secs: Option<u64>,
+}
+
+/// `POST /v1/storage/compact` (owners): compacts the open file now, pass
+/// by pass; requests that come meanwhile wait for a pass to end. Answers
+/// with what it did when it ends.
+async fn storage_compact(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<grafeno::Compaction>> {
+    let input: CompactInput = if body.iter().all(u8::is_ascii_whitespace) {
+        CompactInput::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
+    let db = state.db.clone();
+    let options = grafeno::CompactOptions {
+        maximum: input.maximum,
+        time_limit: std::time::Duration::from_secs(input.max_secs.unwrap_or(600)),
+    };
+    let done = tokio::task::spawn_blocking(move || db.compact_online(&options))
+        .await
+        .map_err(crate::http::joined)??;
+    Ok(Json(done))
 }
 
 /// `GET /v1/storage/migrations` (owners): every migration of this file.

@@ -86,6 +86,16 @@ fn crash_child() {
                 .unwrap();
             println!("done");
         }
+        "compact" => {
+            let db = Grafeno::open(&path).unwrap();
+            loop {
+                db.write(|tx| fill(tx, "temp", 1_500)).unwrap();
+                db.write(|tx| tx.drop_namespace("temp")).unwrap();
+                db.compact_online(&grafeno::CompactOptions::default())
+                    .unwrap();
+                println!("compacted");
+            }
+        }
         "upgrade" => {
             let db = Grafeno::open(&path).unwrap();
             drop(db);
@@ -319,6 +329,23 @@ fn migrations_survive_being_killed() {
             db.begin_read().unwrap().namespace_digest(NS).unwrap(),
             before
         );
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+    }
+}
+
+#[test]
+fn online_compactions_survive_being_killed() {
+    for _ in 0..6 {
+        let db_path = temp("compact.redb");
+        {
+            let db = Grafeno::open(&db_path).unwrap();
+            db.write(|tx| fill(tx, NS, 3_000)).unwrap();
+        }
+        run_and_kill("compact", &db_path, None, 200..2_500);
+        // Reopened, it checks out and holds what it held.
+        let db = Grafeno::open(&db_path).unwrap();
+        assert_eq!(consistent(&db, NS), (3_000, 2_999));
         drop(db);
         let _ = std::fs::remove_file(&db_path);
     }

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::store::{ENVELOPE, ENVELOPE_VERSION, put_varint, storage};
@@ -569,7 +569,7 @@ pub(crate) fn store(tx: &redb::WriteTransaction, trained: &Trained) -> Result<()
 }
 
 /// The dictionaries stored in a database.
-pub(crate) fn list(db: &redb::Database) -> Result<Vec<DictionaryInfo>> {
+pub(crate) fn list(db: &crate::db::Gate) -> Result<Vec<DictionaryInfo>> {
     let read = db.begin_read().map_err(storage)?;
     let mut out: Vec<DictionaryInfo> = read
         .dictionaries()?

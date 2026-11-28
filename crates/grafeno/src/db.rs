@@ -301,12 +301,49 @@ pub enum Durability {
     Eventual,
 }
 
+/// The redb database behind a lock (phase 11 of the storage roadmap):
+/// transactions start under the shared lock, held only while they start;
+/// an online compaction holds it alone, so that what starts meanwhile waits
+/// instead of failing.
+pub(crate) struct Gate {
+    database: std::sync::RwLock<Database>,
+}
+
+impl Gate {
+    pub(crate) fn new(database: Database) -> Self {
+        Self {
+            database: std::sync::RwLock::new(database),
+        }
+    }
+
+    fn shared(&self) -> std::sync::RwLockReadGuard<'_, Database> {
+        self.database.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn begin_read(
+        &self,
+    ) -> std::result::Result<redb::ReadTransaction, redb::TransactionError> {
+        self.shared().begin_read()
+    }
+
+    pub(crate) fn begin_write(
+        &self,
+    ) -> std::result::Result<WriteTransaction, redb::TransactionError> {
+        self.shared().begin_write()
+    }
+
+    /// The database alone: no transaction starts until the guard goes.
+    pub(crate) fn exclusive(&self) -> std::sync::RwLockWriteGuard<'_, Database> {
+        self.database.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// A Grafeno database: one file (or memory) holding many namespaces.
 ///
 /// It allows one writer and many readers at once; each reader sees a fixed
 /// snapshot.
 pub struct Grafeno {
-    db: Arc<Database>,
+    db: Arc<Gate>,
     eventual: AtomicBool,
     /// Commits with eventual durability since the last flush.
     unflushed: AtomicBool,
@@ -510,9 +547,8 @@ impl Grafeno {
         outcome.unwrap_or_else(|_| Err(damaged(&"its pages cannot be read")))
     }
 
-    /// An in-memory database: for tests and short-lived agents.
-    /// The redb database itself, for the engine's own maintenance.
-    pub(crate) fn raw(&self) -> &Database {
+    /// The redb database, for the engine's own maintenance.
+    pub(crate) fn raw(&self) -> &Gate {
         &self.db
     }
 
@@ -659,7 +695,7 @@ impl Grafeno {
             .hyperedge_layout
             .store(layout >= HYPEREDGE_LAYOUT, Ordering::Relaxed);
         Ok(Self {
-            db: Arc::new(db),
+            db: Arc::new(Gate::new(db)),
             eventual: AtomicBool::new(false),
             unflushed: AtomicBool::new(false),
             shared,
@@ -1741,7 +1777,7 @@ pub struct WriteTx {
     pub(crate) tx: WriteTransaction,
     /// The database, for read snapshots of what this transaction started
     /// from (vector inserts are planned on one at commit).
-    pub(crate) database: Arc<Database>,
+    pub(crate) database: Arc<Gate>,
     /// Decoded vectors and links, shared by the vector writes of this transaction.
     pub(crate) vectors: vector::Cache,
     pub(crate) shared: Arc<Shared>,

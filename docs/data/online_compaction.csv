@@ -1,0 +1,11 @@
+nodes,file_before_mib,file_after_mib,passes,longest_pass_ms,seconds,failed
+200000,272.00,57.27,1,402,0.44,0
+
+phase,kind,requests,p50_ms,p99_ms,max_ms
+before,reads,460,23.863,36.756,454.821
+before,writes,424,1.894,3.218,437.835
+during,reads,5,22.190,22.526,413.797
+during,writes,1,2.272,2.272,2.272
+
+vacuum_closed_before_mib,vacuum_closed_after_mib
+114.51,57.30

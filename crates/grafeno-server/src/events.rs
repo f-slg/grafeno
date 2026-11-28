@@ -787,6 +787,76 @@ impl BackgroundConfig {
     }
 }
 
+/// Compacts the open file within the `[maintenance]` window (phase 11),
+/// once a window, when enough would come back. A pass holds the database:
+/// requests that come meanwhile wait for it.
+fn spawn_compaction(state: AppState, window: (u32, u32)) {
+    let index = {
+        let mut runners = state.runners.lock().unwrap_or_else(|e| e.into_inner());
+        runners.push(RunnerStatus {
+            namespace: "*".into(),
+            task: "compact".into(),
+            ..RunnerStatus::default()
+        });
+        runners.len() - 1
+    };
+    let config = state.maintenance.clone();
+    let every = Duration::from_secs(config.check_every_secs.unwrap_or(300).max(10));
+    tokio::spawn(async move {
+        // Done in this window already: wait for the next one.
+        let mut done = false;
+        loop {
+            tokio::time::sleep(every).await;
+            let minute = (Timestamp::now().as_micros() / 60_000_000).rem_euclid(1_440) as u32;
+            if !crate::config::in_window(window, minute) {
+                done = false;
+                continue;
+            }
+            if done {
+                continue;
+            }
+            let state2 = state.clone();
+            let config2 = config.clone();
+            let outcome = tokio::task::spawn_blocking(
+                move || -> grafeno::Result<Option<grafeno::Compaction>> {
+                    let usage = state2.db.storage_usage()?;
+                    let (Some(file), Some(used)) = (usage.file_bytes, usage.allocated_bytes) else {
+                        return Ok(None);
+                    };
+                    let free = file.saturating_sub(used);
+                    let enough = free >= config2.min_free_mib.unwrap_or(256) << 20
+                        && free * 100 >= file * config2.min_free_percent.unwrap_or(25);
+                    if !enough {
+                        return Ok(None);
+                    }
+                    state2
+                        .db
+                        .compact_online(&grafeno::CompactOptions {
+                            maximum: config2.maximum,
+                            time_limit: Duration::from_secs(config2.max_secs.unwrap_or(600)),
+                        })
+                        .map(Some)
+                },
+            )
+            .await;
+            let Ok(report) = outcome else { continue };
+            let mut runners = state.runners.lock().unwrap_or_else(|e| e.into_inner());
+            let status = &mut runners[index];
+            match report {
+                Ok(None) => done = true,
+                Ok(Some(compaction)) => {
+                    done = compaction.finished;
+                    status.runs += 1;
+                    status.last_run = Some(Timestamp::now());
+                    status.last_report = serde_json::to_value(&compaction).ok();
+                    status.last_error = None;
+                }
+                Err(error) => status.last_error = Some(error.to_string()),
+            }
+        }
+    });
+}
+
 /// One look at every vector graph: compacts those worn past
 /// `compact_vectors_at`, or (when asked) whose sampled recall fell below
 /// `compact_vectors_below_recall`. A compaction holds the writer while it
@@ -1096,6 +1166,9 @@ pub fn start(state: &AppState) {
                 }
             }
         });
+    }
+    if let Ok(Some(window)) = state.maintenance.window() {
+        spawn_compaction(state.clone(), window);
     }
     let tasks: Vec<(String, &str)> = state
         .background

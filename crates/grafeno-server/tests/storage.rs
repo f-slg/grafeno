@@ -162,3 +162,89 @@ async fn owners_plan_and_run_migrations() {
     .await;
     assert!(code.is_client_error());
 }
+
+#[tokio::test]
+async fn owners_compact_the_open_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Grafeno::open(dir.path().join("compact.redb")).unwrap());
+    let app = router(AppState::new(db.clone(), Some(OWNER)));
+    for round in 0..3 {
+        call(
+            &app,
+            OWNER,
+            "POST",
+            &format!("/v1/ns{round}/query"),
+            Some(json!({"query": "UNWIND range(1, 3000) AS i CREATE (:Item {i: i, text: 'item ' + toString(i)})"})),
+        )
+        .await;
+    }
+    for round in 0..2 {
+        let (code, _) = call(
+            &app,
+            OWNER,
+            "DELETE",
+            &format!("/v1/namespaces/ns{round}"),
+            None,
+        )
+        .await;
+        assert!(code.is_success(), "{code}");
+    }
+    let (code, done) = call(&app, OWNER, "POST", "/v1/storage/compact", None).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert_eq!(done["finished"], true, "{done}");
+    assert!(done["after"].as_u64().unwrap() <= done["before"].as_u64().unwrap());
+    let (_, report) = call(&app, OWNER, "GET", "/v1/storage", None).await;
+    assert_eq!(report["last_compaction"][1], done);
+    let (code, _) = call(
+        &app,
+        OWNER,
+        "POST",
+        "/v1/storage/compact",
+        Some(json!({"maximum": true, "max_secs": 30})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    // Owners only.
+    call(&app, OWNER, "POST", "/v1/accounts", Some(json!({"name": "reader", "kind": "service", "grants": [{"namespace": "ns2", "role": "read"}]}))).await;
+    let (_, made) = call(
+        &app,
+        OWNER,
+        "POST",
+        "/v1/keys",
+        Some(json!({"name": "r", "account": "reader"})),
+    )
+    .await;
+    let key = made["secret"].as_str().unwrap().to_owned();
+    let (code, _) = call(&app, &key, "POST", "/v1/storage/compact", None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn maintenance_windows_parse_and_wrap_midnight() {
+    use grafeno_server::config::{CompactMode, MaintenanceConfig, in_window};
+    let off = MaintenanceConfig::default();
+    assert_eq!(off.window(), Ok(None));
+    let night = MaintenanceConfig {
+        compact: Some(CompactMode::Window),
+        window: Some("23:30-02:00".into()),
+        ..MaintenanceConfig::default()
+    };
+    let window = night.window().unwrap().unwrap();
+    assert_eq!(window, (23 * 60 + 30, 120));
+    assert!(in_window(window, 0) && in_window(window, 23 * 60 + 45) && !in_window(window, 12 * 60));
+    let day = (3 * 60, 5 * 60);
+    assert!(in_window(day, 4 * 60) && !in_window(day, 5 * 60));
+    for bad in ["3-5", "25:00-01:00", "03:00-03:00"] {
+        let config = MaintenanceConfig {
+            compact: Some(CompactMode::Window),
+            window: Some(bad.into()),
+            ..MaintenanceConfig::default()
+        };
+        assert!(config.window().is_err(), "{bad}");
+    }
+    let missing = MaintenanceConfig {
+        compact: Some(CompactMode::Window),
+        ..MaintenanceConfig::default()
+    };
+    assert!(missing.window().is_err());
+}

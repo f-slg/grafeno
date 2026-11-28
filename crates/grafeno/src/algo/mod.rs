@@ -587,6 +587,8 @@ pub(crate) struct Shared {
     pub(crate) vector_ids_format: std::sync::atomic::AtomicBool,
     /// Vector numbers back to nodes, per space and epoch (phase 10).
     pub(crate) vector_numbers: Arc<crate::vnumbers::Cache>,
+    /// The last online compaction (phase 11), and when it ended.
+    pub(crate) last_compaction: Mutex<Option<(grafeno_core::Timestamp, crate::Compaction)>>,
 }
 
 impl Shared {
@@ -621,6 +623,7 @@ impl Default for Shared {
             fulltext_entries: std::sync::atomic::AtomicBool::new(false),
             vector_ids_format: std::sync::atomic::AtomicBool::new(false),
             vector_numbers: Arc::default(),
+            last_compaction: Mutex::default(),
         }
     }
 }

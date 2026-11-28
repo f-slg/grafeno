@@ -14,6 +14,15 @@ upgraded in place, with a copy kept first.
 
 ## Unreleased
 
+- **Added**: online compaction. A running server gives the space that
+  deletes freed back to the system without stopping: `POST
+  /v1/storage/compact` (owners) compacts now, and `[maintenance] compact =
+  "window"` with a `window` (UTC) compacts within it when enough would come
+  back (`min_free_mib`, `min_free_percent`), stopping at `max_secs`. A pass
+  holds the database for a moment: requests that come meanwhile wait for
+  it instead of failing. On a file of 272 MiB with three quarters deleted
+  it took 0.4 s, left 57.3 MiB (what a `vacuum` of the closed file leaves),
+  and held requests at most 0.44 s. `Grafeno::compact_online` in Rust.
 - **Changed**: with compression on, nodes and edges are stored as typed
   binary records instead of JSON, and read about twice as fast: queries
   that go through many records are 12–30% faster (two hops in a graph of

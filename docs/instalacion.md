@@ -714,6 +714,22 @@ que todos los miembros ejecuten esta versión):
 grafeno storage apply --config /etc/grafeno/grafeno.toml --vector-links ids --verify
 ```
 
+Un servidor en marcha también compacta su archivo sin detenerse: `POST
+/v1/storage/compact` (propietarios) lo compacta en el momento, y una
+ventana de mantenimiento lo hace por su cuenta cuando se recuperaría
+bastante. Una pasada retiene la base de datos un momento (menos de medio
+segundo en un archivo de 272 MiB): las peticiones que llegan mientras tanto
+la esperan, ninguna falla.
+
+```toml
+[maintenance]
+compact = "window"        # off by default
+window = "03:00-05:00"    # UTC; it may run past midnight
+min_free_mib = 256        # only when at least this much would come back
+min_free_percent = 25     # and at least this share of the file
+max_secs = 600            # no pass starts after this long
+```
+
 Un servidor en marcha también planifica y ejecuta migraciones en
 `/v1/storage/migrations` (propietarios), a través de su escritor, entre las
 demás escrituras. En un clúster, migra el archivo de cada miembro con su

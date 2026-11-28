@@ -39,6 +39,14 @@
 //! [indexing]
 //! mode = "automatic"     # of namespaces without one: automatic, manual or hybrid
 //!
+//! [maintenance]          # compaction of the open file (off by default)
+//! compact = "window"     # "off", or compact within the window below
+//! window = "03:00-05:00" # UTC; a pass holds the database, requests wait
+//! min_free_mib = 256     # only when at least this much would come back
+//! min_free_percent = 25  # and at least this share of the file
+//! max_secs = 600         # no pass starts after this long
+//! maximum = false        # also pack partly filled pages (slower)
+//!
 //! [changes]              # the change log, per namespace
 //! enabled = true
 //! max_entries = 1000000  # 0 for no limit
@@ -126,6 +134,9 @@ pub struct Config {
     /// How values are stored (phase 5 of the storage roadmap).
     #[serde(default, skip_serializing_if = "StorageConfig::is_empty")]
     pub storage: StorageConfig,
+    /// Compaction of the open file (phase 11).
+    #[serde(default, skip_serializing_if = "MaintenanceConfig::is_empty")]
+    pub maintenance: MaintenanceConfig,
     /// How namespaces index their properties.
     #[serde(default, skip_serializing_if = "IndexingConfig::is_empty")]
     pub indexing: IndexingConfig,
@@ -402,6 +413,81 @@ pub struct StorageConfig {
     /// lists: `numbers` (the default) or `ids`, as earlier releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_links: Option<grafeno::LinkFormat>,
+}
+
+/// `[maintenance]`: compaction of the open file in a window (phase 11).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// `off` (the default) or `window`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<CompactMode>,
+    /// `HH:MM-HH:MM`, in UTC (it may run past midnight: `23:00-02:00`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// Compact only when at least this many MiB would come back (256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_mib: Option<u64>,
+    /// And at least this share of the file, in percent (25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_percent: Option<u64>,
+    /// No pass starts after this long (600 seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_secs: Option<u64>,
+    /// Also pack partly filled pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximum: bool,
+    /// How often the window is looked at (300 seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_every_secs: Option<u64>,
+}
+
+/// Whether the server compacts its file on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactMode {
+    #[default]
+    Off,
+    Window,
+}
+
+impl MaintenanceConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The window as minutes of the day, start and end, when it is on.
+    pub fn window(&self) -> Result<Option<(u32, u32)>, String> {
+        if self.compact.unwrap_or_default() != CompactMode::Window {
+            return Ok(None);
+        }
+        let text = self
+            .window
+            .as_deref()
+            .ok_or("[maintenance] compact = \"window\" needs a window (\"03:00-05:00\")")?;
+        let minutes = |part: &str| -> Option<u32> {
+            let (h, m) = part.trim().split_once(':')?;
+            let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+            (h < 24 && m < 60).then_some(h * 60 + m)
+        };
+        let (start, end) = text
+            .split_once('-')
+            .and_then(|(a, b)| Some((minutes(a)?, minutes(b)?)))
+            .ok_or_else(|| format!("[maintenance] window {text:?} is not HH:MM-HH:MM"))?;
+        if start == end {
+            return Err("[maintenance] window starts where it ends".into());
+        }
+        Ok(Some((start, end)))
+    }
+}
+
+/// Whether `minute` (of the day) is within the window `(start, end)`.
+pub fn in_window((start, end): (u32, u32), minute: u32) -> bool {
+    if start < end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
 }
 
 /// `[indexing]`: the indexing mode of namespaces that have none of their
