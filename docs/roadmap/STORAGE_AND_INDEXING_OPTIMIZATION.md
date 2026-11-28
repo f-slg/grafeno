@@ -1,7 +1,7 @@
 # Storage and indexing optimization
 
 **Status: approved on 2026-11-26, with the answers proposed in
-[section 14](#14-questions-for-approval); phases 1 to 11 and 13 done, phase 14 next (phase 12 waits on its measurements, Q6).** This
+[section 14](#14-questions-for-approval); phases 1 to 11, 13 and 14 done and released in 0.6.0; phase 12 deferred past it (Q6, see Progress).** This
 document is its source of truth: every step done or left is recorded
 here, in [Progress](#progress), as the work goes on.
 
@@ -654,7 +654,8 @@ with its tests and benchmarks green and this document updated.
 
 - 12.1 The `catalog` table, ids per member (6.5).
 - 12.2 Every table's keys; a full rewrite through the migration.
-- Depends on: 5–10 measured. Go/no-go recorded here.
+- Depends on: 5–10 measured. Go/no-go recorded here: deferred past
+  0.6.0 (see Progress, 2026-11-28).
 
 ### Phase 13 — Whole validation (P1, M) — done
 
@@ -974,5 +975,5 @@ The initiative is complete when, measured against the phase-1 baseline:
 | 2026-11-28 | 13.3 Crashes and interruptions | done | `crash.rs`: imports, rebuilds and drops, upgrades, migrations (resumed to the end with the same digest) and online compactions, each killed at random points; the whole suite green |
 | 2026-11-28 | 13.4 Acceptance (section 13) | reviewed | met: redb 5 the only store; BM25, HNSW and GQ unchanged (every fixture); a server's new namespaces automatic, every mode with tested precedence; compression on by default, adaptive, lossless, versioned, old records readable; smaller storage and cheaper loads with the numbers in `docs/benchmarks.md` and `docs/data/`; the official tool (`grafeno storage plan/apply/resume/verify/status`: dry run, registry, checkpoints, resume, verification, reports, backup, documented way back, idempotent); compaction gives back what `vacuum` would; every decision recorded here. Not covered: a cluster of members on different releases is not tested, and nothing refuses a new format before every member reads it (the guides tell an operator to keep `compression = "off"`, `fulltext = "entries"` and `vector_links = "ids"` until every member runs this release); peak memory, write amplification and recovery time after a crash are not measured |
 | 2026-11-28 | 14 Documentation and scripts | done | the migration guide in both languages (`docs/storage-migration.md`, `docs/migracion-almacenamiento.md`); `packaging/scripts/storage-upgrade.sh` (systemd), `storage-upgrade.ps1` (the Windows service), `storage-upgrade-container.sh` (a container or Compose service); indexing policies in `docs/query-language.md`; `grafeno storage` and `vacuum` in the server READMEs; "Storage migrations" in `docs/cluster-runbooks.md`; the guide linked from `docs/install.md` and `instalacion.md`; CHANGELOG sections with the measured numbers |
-| | 14 Release | next | 0.6.0 after CI, Installers and a dispatched release build are green |
-| | Phase 12 | pending | |
+| 2026-11-28 | 14 Release | done | 0.6.0 tagged after CI, Installers, MSIX and a dispatched release build were green |
+| 2026-11-28 | Phase 12 go/no-go | deferred | not in 0.6.0. What 8.1 and 10.3 measured: names as numbers inside records gain 1–3% once compressed; in keys, which are not compressed, names are what is left of a 71-byte adjacency entry after three 16-byte ids, roughly a tenth of the graph dataset's file (an estimate, not measured). That gain does not pay for rewriting every table's keys in this release; it is decided later, on a measurement of the key bytes names take per dataset |
