@@ -329,7 +329,7 @@ pub fn check_principal_name(name: &str) -> Result<()> {
     }
 }
 
-fn all<T: serde::de::DeserializeOwned>(
+fn all<T: serde::de::DeserializeOwned + 'static>(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
 ) -> Result<Vec<T>> {
     let mut out = Vec::new();
@@ -340,7 +340,7 @@ fn all<T: serde::de::DeserializeOwned>(
     Ok(out)
 }
 
-fn one<T: serde::de::DeserializeOwned>(
+fn one<T: serde::de::DeserializeOwned + 'static>(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
     key: &str,
 ) -> Result<Option<T>> {

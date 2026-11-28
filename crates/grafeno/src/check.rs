@@ -944,7 +944,7 @@ fn unique_clash<S: AsRef<str>>(
 
 /// The next records of `ns` after `after` (moved on past them), up to
 /// 10 000; `None` when there are no more.
-fn page<R: serde::de::DeserializeOwned>(
+fn page<R: serde::de::DeserializeOwned + 'static>(
     tx: &redb::WriteTransaction,
     definition: redb::TableDefinition<RecordKey, &'static [u8]>,
     ns: &str,

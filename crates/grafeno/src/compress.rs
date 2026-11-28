@@ -670,6 +670,69 @@ mod tests {
 
 impl crate::WriteTx {
     /// `raw` as it is stored for `ns` and `kind`: compressed when it pays.
+    /// A node or edge record as written: with compression on, a binary
+    /// record (phase 8) in an envelope; off, JSON as earlier layouts.
+    pub(crate) fn pack_record(
+        &self,
+        ns: &str,
+        kind: StoredKind,
+        binary: impl FnOnce() -> Vec<u8>,
+        json: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        if self.shared.compression.off.load(Ordering::Relaxed) {
+            return Ok(self.pack(ns, kind, json()?));
+        }
+        // Compressed when it pays; else in a plain envelope once the file
+        // holds envelopes, and JSON before (a file stays readable by
+        // earlier releases until its first compressed value).
+        let (out, enveloped) = self.shared.compression.pack(ns, kind, binary(), false);
+        if enveloped {
+            self.wrote_envelope.set(true);
+            return Ok(out);
+        }
+        if self.values_exist() {
+            return Ok(envelope(&out, Codec::Plain, None, &out));
+        }
+        json()
+    }
+
+    /// [`WriteTx::pack_record`] for a payload already in either form (a
+    /// migration's): the same choice, compressing always being asked.
+    pub(crate) fn pack_record_payload(
+        &self,
+        ns: &str,
+        kind: StoredKind,
+        payload: &[u8],
+    ) -> Result<Vec<u8>> {
+        let binary = || -> Result<Vec<u8>> {
+            if crate::record_codec::is_binary(payload) {
+                return Ok(payload.to_vec());
+            }
+            Ok(match kind {
+                StoredKind::Node => crate::record_codec::encode_node(
+                    &serde_json::from_slice(payload)
+                        .map_err(|e| Error::Serialization(e.to_string()))?,
+                ),
+                _ => crate::record_codec::encode_edge(
+                    &serde_json::from_slice(payload)
+                        .map_err(|e| Error::Serialization(e.to_string()))?,
+                ),
+            })
+        };
+        let (out, enveloped) = self
+            .shared
+            .compression
+            .pack_as(ns, kind, binary()?, false, true);
+        if enveloped {
+            self.wrote_envelope.set(true);
+            return Ok(out);
+        }
+        if self.values_exist() {
+            return Ok(envelope(&out, Codec::Plain, None, &out));
+        }
+        crate::record_codec::as_json(payload)
+    }
+
     pub(crate) fn pack(&self, ns: &str, kind: StoredKind, raw: Vec<u8>) -> Vec<u8> {
         let (out, enveloped) = self.shared.compression.pack(ns, kind, raw, false);
         if enveloped {
@@ -824,10 +887,30 @@ fn samples_of(read: &crate::ReadTx, ns: &str, kind: StoredKind) -> Result<(u64, 
     }
     let raw = |bytes: &[u8]| -> Result<Vec<u8>> { Ok(unwrap_envelope(bytes)?.into_owned()) };
     let text = |text: &str| -> Result<Vec<u8>> { Ok(text.as_bytes().to_vec()) };
+    // Nodes and edges are written as binary records (phase 8): their
+    // dictionaries learn that form, whatever form they are stored in now.
+    let node = |bytes: &[u8]| -> Result<Vec<u8>> {
+        let payload = unwrap_envelope(bytes)?;
+        if crate::record_codec::is_binary(&payload) {
+            return Ok(payload.into_owned());
+        }
+        Ok(crate::record_codec::encode_node(
+            &serde_json::from_slice(&payload).map_err(|e| Error::Serialization(e.to_string()))?,
+        ))
+    };
+    let edge = |bytes: &[u8]| -> Result<Vec<u8>> {
+        let payload = unwrap_envelope(bytes)?;
+        if crate::record_codec::is_binary(&payload) {
+            return Ok(payload.into_owned());
+        }
+        Ok(crate::record_codec::encode_edge(
+            &serde_json::from_slice(&payload).map_err(|e| Error::Serialization(e.to_string()))?,
+        ))
+    };
     let records = (ns, 0u128)..(end.as_str(), 0u128);
     match kind {
-        StoredKind::Node => pass!(&read.nodes, records.clone(), raw),
-        StoredKind::Edge => pass!(&read.edges, records.clone(), raw),
+        StoredKind::Node => pass!(&read.nodes, records.clone(), node),
+        StoredKind::Edge => pass!(&read.edges, records.clone(), edge),
         StoredKind::HyperEdge => {
             let table = read
                 .tx

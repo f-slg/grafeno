@@ -178,9 +178,38 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| Error::Serialization(e.to_string()))
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let json = unwrap_envelope(bytes)?;
-    serde_json::from_slice(&json).map_err(|e| Error::Serialization(e.to_string()))
+pub(crate) fn decode<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T> {
+    let payload = unwrap_envelope(bytes)?;
+    if crate::record_codec::is_binary(&payload) {
+        return binary_as(&payload);
+    }
+    serde_json::from_slice(&payload).map_err(|e| Error::Serialization(e.to_string()))
+}
+
+/// A binary node or edge record (phase 8) as `T`: decoded directly when
+/// `T` is the record's type, through JSON otherwise.
+fn binary_as<T: DeserializeOwned + 'static>(payload: &[u8]) -> Result<T> {
+    use std::any::{Any, TypeId};
+    let direct: Option<Box<dyn Any>> = match payload.first() {
+        Some(&crate::record_codec::NODE_FORMAT)
+            if TypeId::of::<T>() == TypeId::of::<grafeno_core::Node>() =>
+        {
+            Some(Box::new(crate::record_codec::decode_node(payload)?))
+        }
+        Some(&crate::record_codec::EDGE_FORMAT)
+            if TypeId::of::<T>() == TypeId::of::<grafeno_core::Edge>() =>
+        {
+            Some(Box::new(crate::record_codec::decode_edge(payload)?))
+        }
+        _ => None,
+    };
+    match direct.map(|any| any.downcast::<T>()) {
+        Some(Ok(value)) => Ok(*value),
+        _ => {
+            let json = crate::record_codec::as_json(payload)?;
+            serde_json::from_slice(&json).map_err(|e| Error::Serialization(e.to_string()))
+        }
+    }
 }
 
 /// The first byte of a value in an envelope (docs/roadmap/
@@ -263,7 +292,7 @@ pub(crate) fn check_label(label: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_record<R: DeserializeOwned>(
+pub(crate) fn read_record<R: DeserializeOwned + 'static>(
     table: &impl ReadableTable<RecordKey, &'static [u8]>,
     ns: &str,
     id: u128,
@@ -275,7 +304,7 @@ pub(crate) fn read_record<R: DeserializeOwned>(
 }
 
 /// Every record of a namespace, in id (creation) order.
-pub(crate) fn scan_records<R: DeserializeOwned>(
+pub(crate) fn scan_records<R: DeserializeOwned + 'static>(
     table: &impl ReadableTable<RecordKey, &'static [u8]>,
     ns: &str,
 ) -> Result<Vec<R>> {
@@ -415,7 +444,7 @@ pub(crate) type Bounds<K> = (Bound<K>, Bound<K>);
 
 /// Up to `limit` records of a namespace with an id greater than `after`, in
 /// id order, that pass `keep`.
-pub(crate) fn scan_page<R: DeserializeOwned>(
+pub(crate) fn scan_page<R: DeserializeOwned + 'static>(
     table: &impl ReadableTable<RecordKey, &'static [u8]>,
     ns: &str,
     after: Option<u128>,

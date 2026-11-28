@@ -1974,6 +1974,42 @@ in `docs/data/compression.csv`, against the redb 5 run of
 The other operations are within ±5% (full list in the CSV). Reads that
 go through many records pay for decompressing each one: 8–12%.
 
+## Binary records (phase 8)
+
+Measured first with `crates/grafeno/examples/property_encodings.rs`
+(`docs/data/property_encodings.csv`): the same records as JSON and as
+binary records, each compressed with a dictionary trained on 2% of them,
+bytes and the time to decompress and decode one:
+
+| records | JSON | binary, names as numbers | binary, names written | decode JSON | decode binary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| catalogue nodes | 145.4 B | 123.0 B | 126.7 B | 1.36 µs | 0.84 µs |
+| catalogue edges | 104.4 B | 66.4 B | 67.3 B | 1.07 µs | 0.30 µs |
+| order rows | 84.5 B | 67.6 B | 68.9 B | 1.39 µs | 0.74 µs |
+| memories | 109.6 B | 93.4 B | 93.4 B | 1.49 µs | 0.78 µs |
+
+Names as numbers save almost nothing once the dictionary carries them,
+so records keep their names. The storage suite, the build before phase 8
+against this one, twice each in one session
+(`docs/data/binary_records_before.csv`, `binary_records_after.csv`); every
+result matches the fixtures:
+
+| dataset | operation | p50 ms before | after |
+| --- | --- | ---: | ---: |
+| graph | two hops, count | 13.2–13.8 | 9.3 |
+| rows | unindexed filter, count | 115.0–118.2 | 99.9–103.6 |
+| rows | a country's latest 20 | 9.4–9.5 | 8.1–8.3 |
+| catalog | two hops up the hierarchy | 0.058–0.059 | 0.056–0.062 |
+| catalog | write a node | 1.26–1.29 | 1.23–1.27 |
+
+| dataset | stored MiB before | after |
+| --- | ---: | ---: |
+| graph | 186.2 | 179.5 |
+| memory | 13.9 | 13.2 |
+| rows | 95.0 | 94.3 |
+| catalog | 229.6–230.2 | 229.4 |
+| documents | 386.0 | 386.0 |
+
 ## Vector links by number (phase 10)
 
 The storage suite's catalogue (100,000 vectors of 64 values, one vector

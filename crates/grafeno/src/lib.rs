@@ -44,6 +44,7 @@ mod merge;
 mod migrations;
 mod namespace;
 mod planstats;
+mod record_codec;
 mod replication;
 mod resolve;
 mod rights;

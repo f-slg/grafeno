@@ -2475,7 +2475,12 @@ impl WriteTx {
         previous: Option<&Node>,
     ) -> Result<()> {
         self.decide_indexes(ns, node)?;
-        let bytes = self.pack(ns, crate::compress::StoredKind::Node, encode(node)?);
+        let bytes = self.pack_record(
+            ns,
+            crate::compress::StoredKind::Node,
+            || crate::record_codec::encode_node(node),
+            || encode(node),
+        )?;
         let id = node.id.as_u128();
         self.note(Touch::Node(ns.to_owned(), id));
         self.tx
@@ -2552,7 +2557,12 @@ impl WriteTx {
     /// Writes the edge record and its adjacency entries (no counters).
     pub(crate) fn put_edge(&mut self, ns: &str, edge: &Edge) -> Result<()> {
         self.note(Touch::Edge(ns.to_owned(), edge.id.as_u128()));
-        let bytes = self.pack(ns, crate::compress::StoredKind::Edge, encode(edge)?);
+        let bytes = self.pack_record(
+            ns,
+            crate::compress::StoredKind::Edge,
+            || crate::record_codec::encode_edge(edge),
+            || encode(edge),
+        )?;
         let (from, to, id) = (edge.from.as_u128(), edge.to.as_u128(), edge.id.as_u128());
         let label = edge.label.as_str();
         let previous: Option<Edge> = self

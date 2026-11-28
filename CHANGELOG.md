@@ -14,6 +14,15 @@ upgraded in place, with a copy kept first.
 
 ## Unreleased
 
+- **Changed**: with compression on, nodes and edges are stored as typed
+  binary records instead of JSON, and read about twice as fast: queries
+  that go through many records are 12–30% faster (two hops in a graph of
+  550,000 records 13.2 → 9.3 ms; an unindexed count over 300,000 rows 115
+  → 100 ms), and edges take 11% less space. They read, export and replicate
+  exactly as before. A file keeps JSON until its first compressed value,
+  so it stays readable by earlier releases until then; compression off
+  keeps JSON, and `grafeno storage apply --encoding json` brings every
+  record back.
 - **Changed**: vector indexes store their graph's neighbor lists in a
   quarter of the space. Each vector gets a number in its space, and a
   list keeps numbers of one to three bytes instead of 16-byte ids: the

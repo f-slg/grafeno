@@ -264,10 +264,37 @@ fn codec_of(bytes: &[u8]) -> Option<u8> {
 /// plan's estimate: a compressed one is rewritten when it was not
 /// compressed with a dictionary).
 fn may_need(bytes: &[u8], encoding: Encoding) -> bool {
+    // A binary record in a plain envelope is what compressing leaves when
+    // it does not pay (phase 8).
+    let plain_binary = || {
+        codec_of(bytes) == Some(0)
+            && unwrap_envelope(bytes).is_ok_and(|payload| crate::record_codec::is_binary(&payload))
+    };
     match (encoding, codec_of(bytes)) {
         (Encoding::Json, codec) => codec.is_some(),
         (Encoding::Envelope, codec) => codec != Some(0),
-        (Encoding::Compressed, codec) => codec != Some(3),
+        (Encoding::Compressed, codec) => codec != Some(3) && !plain_binary(),
+    }
+}
+
+/// A node or edge record's payload in the form `encoding` keeps: JSON for
+/// `Json`, a binary record (phase 8) in an envelope.
+fn record_form(kind: StoredKind, payload: &[u8], encoding: Encoding) -> Result<Vec<u8>> {
+    let binary = crate::record_codec::is_binary(payload);
+    match (encoding, kind) {
+        (Encoding::Json, _) if binary => crate::record_codec::as_json(payload),
+        (Encoding::Json, _) => Ok(payload.to_vec()),
+        (_, StoredKind::Node) if !binary => {
+            let node: grafeno_core::Node =
+                serde_json::from_slice(payload).map_err(|e| Error::Serialization(e.to_string()))?;
+            Ok(crate::record_codec::encode_node(&node))
+        }
+        (_, StoredKind::Edge) if !binary => {
+            let edge: grafeno_core::Edge =
+                serde_json::from_slice(payload).map_err(|e| Error::Serialization(e.to_string()))?;
+            Ok(crate::record_codec::encode_edge(&edge))
+        }
+        _ => Ok(payload.to_vec()),
     }
 }
 
@@ -344,11 +371,15 @@ impl ReadTx {
             for item in table.range(records.clone()).map_err(storage)? {
                 let (key, value) = item.map_err(storage)?;
                 counts[at] += 1;
-                add(
-                    at as u8,
-                    &key.value().1.to_le_bytes(),
-                    &unwrap_envelope(value.value())?,
-                );
+                // Nodes and edges as the engine writes them in JSON,
+                // whatever form stores them (phase 8).
+                let payload = unwrap_envelope(value.value())?;
+                let record = match slot {
+                    Slot::Nodes => crate::record_codec::canonical(&payload, true)?,
+                    Slot::Edges => crate::record_codec::canonical(&payload, false)?,
+                    _ => payload.into_owned(),
+                };
+                add(at as u8, &key.value().1.to_le_bytes(), &record);
             }
         }
         for item in self.texts.range(records.clone()).map_err(storage)? {
@@ -1046,7 +1077,18 @@ fn records_batch(
         let id = key.value().1;
         last = Some(id);
         let raw = unwrap_envelope(value.value())?.into_owned();
-        let new = target(tx, ns, slot.kind(), &raw, encoding, false);
+        let records = matches!(slot, Slot::Nodes | Slot::Edges);
+        let new = if records {
+            match encoding {
+                Encoding::Compressed => tx.pack_record_payload(ns, slot.kind(), &raw)?,
+                _ => {
+                    let form = record_form(slot.kind(), &raw, encoding)?;
+                    target(tx, ns, slot.kind(), &form, encoding, false)
+                }
+            }
+        } else {
+            target(tx, ns, slot.kind(), &raw, encoding, false)
+        };
         if new != value.value() {
             pending.push((id, raw, new));
         }
@@ -1056,7 +1098,21 @@ fn records_batch(
         }
     }
     for (id, raw, new) in &pending {
-        same(raw, new, &format!("record {id:032x} of {ns}"))?;
+        let what = format!("record {id:032x} of {ns}");
+        if matches!(slot, Slot::Nodes | Slot::Edges) {
+            // The same record, whatever form each is in.
+            let after = unwrap_envelope(new)?;
+            let node = slot == Slot::Nodes;
+            if crate::record_codec::canonical(raw, node)?
+                != crate::record_codec::canonical(&after, node)?
+            {
+                return Err(Error::Invalid(format!(
+                    "{what} would not read the same reencoded"
+                )));
+            }
+        } else {
+            same(raw, new, &what)?;
+        }
         table.insert((ns, *id), new.as_slice()).map_err(storage)?;
     }
     Ok((pending.len() as u64, last))
