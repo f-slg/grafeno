@@ -13,6 +13,16 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+- **Fixed**: rebuilding indexes (`grafeno rebuild`, `POST
+  /v1/{ns}/rebuild`, a migration's `--reindex-existing`) rewrote every
+  node, edge and text in the encoding in use, so a migration to JSON with a
+  reindex, on a file with dictionaries, compressed every record and then
+  rewrote it back, and reported more records rewritten than its plan said
+  (Studio showed "3,000 / 0"). A rebuild now leaves records and texts as
+  they are stored and rebuilds only what derives from them.
+
 ## 0.6.0 (2026-11-28)
 
 Smaller files and cheaper loads: compression on by default, typed binary

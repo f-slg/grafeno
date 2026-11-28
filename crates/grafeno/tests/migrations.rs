@@ -261,3 +261,41 @@ fn a_packed_file_has_nothing_pending() {
     let pending = db.pending_work().unwrap();
     assert!(pending.is_empty(), "{pending:?}");
 }
+
+#[test]
+fn a_reencode_step_rewrites_what_its_plan_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample(&dir.path().join("counts.redb"));
+    // What a server does after a load: dictionaries trained, the records
+    // written before them left as they were.
+    assert!(
+        !db.train_dictionaries(&grafeno::TrainOptions {
+            min_values: 1_000,
+            ..grafeno::TrainOptions::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+    let exclusive = RunControl {
+        exclusive: true,
+        ..RunControl::default()
+    };
+    // JSON on a file that is JSON already, then out to envelopes and back,
+    // each with a reindex (which rewrites no record): each record either
+    // needs rewriting or not, so the estimate is exact.
+    for encoding in [Encoding::Json, Encoding::Envelope, Encoding::Json] {
+        let plan = db.plan_migration(&options(encoding)).unwrap();
+        db.start_migration(&plan).unwrap();
+        let done = db.run_migration(&plan.id, &exclusive).unwrap();
+        assert_eq!(done.state, MigrationState::Completed, "{done:?}");
+        for (planned, step) in plan.steps.iter().zip(&done.steps) {
+            if step.kind == StepKind::Reencode {
+                assert_eq!(
+                    (step.namespace.as_str(), step.done),
+                    (planned.namespace.as_str(), planned.estimate),
+                    "{encoding:?}"
+                );
+            }
+        }
+    }
+}

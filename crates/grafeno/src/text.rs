@@ -193,6 +193,13 @@ pub(crate) fn index(
     text: &str,
 ) -> Result<()> {
     remove(tx, packer, ns, node)?;
+    put(tx, packer, ns, node.as_u128(), text)?;
+    index_terms(tx, ns, node, text)
+}
+
+/// The postings, length and statistics of a text already stored (a rebuild
+/// leaves the text as it is stored).
+pub(crate) fn index_terms(tx: &WriteTransaction, ns: &str, node: NodeId, text: &str) -> Result<()> {
     let id = node.as_u128();
     let terms = tokenize_in(language_of(tx, ns)?, text);
     let length = terms.len() as u32;
@@ -202,7 +209,7 @@ pub(crate) fn index(
             .insert((ns, term, id), (frequency, length))
             .map_err(storage)?;
     }
-    put(tx, packer, ns, id, text)?;
+    drop(postings);
     tx.open_table(TEXT_LENGTHS)
         .map_err(storage)?
         .insert((ns, id), length)

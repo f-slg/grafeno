@@ -685,9 +685,14 @@ impl WriteTx {
                 // entries for a catalogue, and a change event each).
                 let logging = std::mem::replace(&mut tx.log_changes, false);
                 let deciding = std::mem::replace(&mut tx.deciding_indexes, false);
+                // Nor does it change how records are stored: a migration
+                // to JSON with a reindex rewrote every record compressed
+                // and then back once dictionaries existed.
+                let keeping = std::mem::replace(&mut tx.keep_records, true);
                 let rebuilt = tx.rebuild_indexes_inner(ns);
                 tx.log_changes = logging;
                 tx.deciding_indexes = deciding;
+                tx.keep_records = keeping;
                 rebuilt
             },
         )
@@ -710,7 +715,8 @@ impl WriteTx {
             }
             ids.insert(key.value().1);
         }
-        // Texts and vectors are removed and indexed again, so they are held.
+        // Texts stay stored as they are and are indexed again; vectors are
+        // removed and inserted again. Both are held.
         let texts = text::texts_of(tx, ns)?;
         let mut vectors = Vec::new();
         {
@@ -791,14 +797,16 @@ impl WriteTx {
             .map_err(storage)?
             .retain_in((ns, 0u128).., |key, _| other(key.0))
             .map_err(storage)?;
+        // Only the texts of missing nodes go; the others keep their
+        // encoding (a rebuild rewrote every one in the current one).
         tx.open_table(TEXTS)
             .map_err(storage)?
-            .retain_in((ns, 0u128).., |key, _| other(key.0))
+            .retain_in((ns, 0u128).., |key, _| other(key.0) || ids.contains(&key.1))
             .map_err(storage)?;
         if crate::compress::has_table(tx, redb::TableHandle::name(&crate::store::TEXT_VALUES))? {
             tx.open_table(crate::store::TEXT_VALUES)
                 .map_err(storage)?
-                .retain_in((ns, 0u128).., |key, _| other(key.0))
+                .retain_in((ns, 0u128).., |key, _| other(key.0) || ids.contains(&key.1))
                 .map_err(storage)?;
         }
         for definition in [VECTORS, VECTORS_Q8] {
@@ -861,13 +869,7 @@ impl WriteTx {
         }
         for (id, content) in &texts {
             if ids.contains(id) {
-                text::index(
-                    &self.tx,
-                    &self.packer(),
-                    ns,
-                    NodeId::from_u128(*id),
-                    content,
-                )?;
+                text::index_terms(&self.tx, ns, NodeId::from_u128(*id), content)?;
                 report.texts += 1;
             } else {
                 report.dropped_texts += 1;

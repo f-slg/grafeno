@@ -825,6 +825,7 @@ impl Grafeno {
             indexing_dirty: std::collections::HashSet::new(),
             indexing_decided: std::collections::HashSet::new(),
             deciding_indexes: true,
+            keep_records: false,
             deferred_indexes: None,
             build_records: None,
             subscription_cache: None,
@@ -1805,6 +1806,9 @@ pub struct WriteTx {
     pub(crate) indexing_decided: std::collections::HashSet<String>,
     /// Off while indexes are rebuilt: writes decide nothing.
     pub(crate) deciding_indexes: bool,
+    /// On while indexes are rebuilt: node and edge records stay as they are
+    /// stored, so a rebuild changes no record's encoding.
+    pub(crate) keep_records: bool,
     /// A bulk load's automatic decisions, held back until it ends.
     pub(crate) deferred_indexes: Option<crate::indexing::DeferredIndexes>,
     /// Records read for index builds, shared by the builds of one batch
@@ -2511,19 +2515,21 @@ impl WriteTx {
         previous: Option<&Node>,
     ) -> Result<()> {
         self.decide_indexes(ns, node)?;
-        let bytes = self.pack_record(
-            ns,
-            crate::compress::StoredKind::Node,
-            || crate::record_codec::encode_node(node),
-            || encode(node),
-        )?;
         let id = node.id.as_u128();
         self.note(Touch::Node(ns.to_owned(), id));
-        self.tx
-            .open_table(NODES)
-            .map_err(storage)?
-            .insert((ns, id), bytes.as_slice())
-            .map_err(storage)?;
+        if !self.keep_records {
+            let bytes = self.pack_record(
+                ns,
+                crate::compress::StoredKind::Node,
+                || crate::record_codec::encode_node(node),
+                || encode(node),
+            )?;
+            self.tx
+                .open_table(NODES)
+                .map_err(storage)?
+                .insert((ns, id), bytes.as_slice())
+                .map_err(storage)?;
+        }
 
         self.remember_before(
             ns,
@@ -2593,22 +2599,32 @@ impl WriteTx {
     /// Writes the edge record and its adjacency entries (no counters).
     pub(crate) fn put_edge(&mut self, ns: &str, edge: &Edge) -> Result<()> {
         self.note(Touch::Edge(ns.to_owned(), edge.id.as_u128()));
-        let bytes = self.pack_record(
-            ns,
-            crate::compress::StoredKind::Edge,
-            || crate::record_codec::encode_edge(edge),
-            || encode(edge),
-        )?;
         let (from, to, id) = (edge.from.as_u128(), edge.to.as_u128(), edge.id.as_u128());
         let label = edge.label.as_str();
-        let previous: Option<Edge> = self
-            .tx
-            .open_table(EDGES)
-            .map_err(storage)?
-            .insert((ns, id), bytes.as_slice())
-            .map_err(storage)?
-            .map(|old| decode(old.value()))
-            .transpose()?;
+        let previous: Option<Edge> = if self.keep_records {
+            // The record is the one stored: what it was is what it is.
+            self.tx
+                .open_table(EDGES)
+                .map_err(storage)?
+                .get((ns, id))
+                .map_err(storage)?
+                .map(|old| decode(old.value()))
+                .transpose()?
+        } else {
+            let bytes = self.pack_record(
+                ns,
+                crate::compress::StoredKind::Edge,
+                || crate::record_codec::encode_edge(edge),
+                || encode(edge),
+            )?;
+            self.tx
+                .open_table(EDGES)
+                .map_err(storage)?
+                .insert((ns, id), bytes.as_slice())
+                .map_err(storage)?
+                .map(|old| decode(old.value()))
+                .transpose()?
+        };
         let existed = previous.is_some();
         self.remember_before(
             ns,
