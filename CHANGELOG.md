@@ -13,7 +13,10 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.6.1 (2026-11-28)
+
+A fix for rebuilding indexes. Nothing changes in the file layout or the
+HTTP API (still 1).
 
 - **Fixed**: rebuilding indexes (`grafeno rebuild`, `POST
   /v1/{ns}/rebuild`, a migration's `--reindex-existing`) rewrote every
