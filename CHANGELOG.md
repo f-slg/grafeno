@@ -9,10 +9,26 @@ the release workflow refuses a tag whose version has no section.
 What the engine speaks to clients is versioned apart from it: the HTTP
 API version (`GET /v1/about`, now 1) changes only when a change would
 break a client of the previous one, and the database files' layout
-version (now 19 for a file that holds hyperedges, 18 otherwise) is
-upgraded in place, with a copy kept first.
+version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
+holds the storage formats of 0.6.0) is upgraded in place, with a copy
+kept first.
 
-## Unreleased
+## 0.6.0 (2026-11-28)
+
+Smaller files and cheaper loads: compression on by default, typed binary
+records, packed full-text postings, vector links by number, automatic
+indexing per namespace, online compaction, and `grafeno storage` to
+migrate an existing database (`docs/storage-migration.md`). On the
+storage suite, against 0.5.3, every dataset stores 21–47% less (the
+catalogue 341.8 → 229.3 MiB, the graph 339.1 → 179.3), loads are up to
+35% faster and reads through many records 10–24% faster; a lookup by
+code takes 5 µs more and node text search 13% more, the price of
+decompressing. The HTTP API stays 1. Files are upgraded in place and stay
+readable by 0.5.x until they hold a new format (layouts 20–22, which
+0.5.x refuses with a message); `grafeno storage apply` brings them back.
+In a cluster, keep `[storage] compression = "off"`, `fulltext =
+"entries"` and `vector_links = "ids"` until every member runs 0.6.0
+(`docs/cluster-runbooks.md`, "Storage migrations").
 
 - **Added**: the storage migration guide (`docs/storage-migration.md`,
   `docs/migracion-almacenamiento.md`): what changed, how to look, plan,
