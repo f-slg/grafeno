@@ -19,8 +19,12 @@ El binario `grafeno` sirve y administra una base de datos Grafeno
 - `grafeno doctor [--instance NAME]`: revisa la configuración y sus
   permisos, la carpeta de datos, el formato de la base, el espacio libre en
   disco, el puerto y el servicio; termina con error si una revisión falla.
-- `grafeno config init | path | token`: el archivo de configuración de un
-  servidor instalado (`grafeno.toml`).
+- `grafeno config init | path | token | get | set | unset`: el archivo de
+  configuración de un servidor instalado (`grafeno.toml`); `get`, `set` y
+  `unset` leen y cambian un ajuste (`maintenance.window`) conservando los
+  comentarios del archivo, y rechazan lo que el servidor no aceptaría. Los
+  propietarios hacen lo mismo en GQ: `SHOW SETTINGS`, `ALTER SERVER SET
+  clave = valor`, `ALTER SERVER RESET clave`.
 - `grafeno service install [--account "NT SERVICE\Grafeno"] | uninstall`:
   el servicio de Windows (LocalSystem salvo que se indique una cuenta).
 - `grafeno mcp`: un servidor MCP sobre stdio, para agentes (cualquier

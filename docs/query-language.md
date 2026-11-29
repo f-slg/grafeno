@@ -1434,6 +1434,31 @@ privilege (administrators have it), and reading also needs `read`. A
 reader whose roles limit which records it sees is refused the events,
 since they show whole records.
 
+## Server settings
+
+A server's owners read and change its settings file (`grafeno.toml`) in
+GQ, as `grafeno config get/set/unset` does from a shell:
+
+```text
+SHOW SETTINGS;
+ALTER SERVER SET maintenance.window = '01:00-03:00';
+ALTER SERVER SET maintenance = {compact: 'window', window: '02:00-04:00', maximum: true};
+ALTER SERVER SET changes.max_age_days = 30;
+ALTER SERVER RESET maintenance;
+```
+
+A key is a name (`addr`) or a section and a name (`maintenance.window`); a
+value is a literal, and a map sets a section whole. `SHOW SETTINGS`
+returns `key` and `value` for every setting the file gives (the token and
+the cluster's secret show as `(hidden)`). `ALTER SERVER SET` returns `key`,
+`value` and `applied`; `RESET` returns `key`, `reset` (whether the file had
+it) and `applied`. `applied` is `now` for the maintenance, which a running
+server takes at once, and `when the server restarts` for the rest. A value
+the server would not take is refused and the file is left as it was;
+comments in the file are kept. Secrets are not set here: the token is
+changed with `grafeno config token --rotate`. Only owners may run these
+statements, and only on a server started from a settings file.
+
 ## Users, roles and privileges
 
 Accounts and roles (see the server's README) are managed in GQ by those who

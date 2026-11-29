@@ -70,8 +70,9 @@ pub struct AppState {
     pub events: Arc<crate::events::Events>,
     /// Work that runs from the change log.
     pub background: crate::events::BackgroundConfig,
-    /// Compaction of the open file in a window (phase 11).
-    pub maintenance: crate::config::MaintenanceConfig,
+    /// Compaction of the open file in a window (phase 11): read on each
+    /// look at the window, so `ALTER SERVER SET maintenance…` takes at once.
+    pub maintenance: Arc<std::sync::RwLock<crate::config::MaintenanceConfig>>,
     pub runners: Arc<std::sync::Mutex<Vec<crate::events::RunnerStatus>>>,
     /// The cluster group this state serves (0 on a single server).
     pub group: u64,
@@ -388,7 +389,7 @@ impl AppState {
             metrics: Arc::default(),
             import_chunk: IMPORT_CHUNK,
             background: crate::events::BackgroundConfig::default(),
-            maintenance: crate::config::MaintenanceConfig::default(),
+            maintenance: Arc::default(),
             runners: Arc::default(),
             group: 0,
             groups: Arc::default(),
@@ -465,8 +466,26 @@ impl AppState {
     }
 
     pub fn with_maintenance(mut self, maintenance: crate::config::MaintenanceConfig) -> Self {
-        self.maintenance = maintenance;
+        self.maintenance = Arc::new(std::sync::RwLock::new(maintenance));
         self
+    }
+
+    /// The maintenance in force.
+    pub fn maintenance(&self) -> crate::config::MaintenanceConfig {
+        self.maintenance
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The settings file this server was started from, for `SHOW
+    /// SETTINGS` and `ALTER SERVER` (owners): `None` without one.
+    pub fn settings_store(&self) -> Option<grafeno_query::Settings> {
+        let path = self.token.as_ref()?.file()?.to_path_buf();
+        Some(grafeno_query::Settings(Arc::new(FileSettings {
+            path,
+            maintenance: self.maintenance.clone(),
+        })))
     }
 
     pub fn with_import_chunk(mut self, chunk: usize) -> Self {
@@ -3500,6 +3519,42 @@ struct ImportParams {
     finish: bool,
 }
 
+/// The settings file of a running server: what GQ's `SHOW SETTINGS` and
+/// `ALTER SERVER` change; its maintenance is taken at once.
+struct FileSettings {
+    path: std::path::PathBuf,
+    maintenance: Arc<std::sync::RwLock<crate::config::MaintenanceConfig>>,
+}
+
+impl FileSettings {
+    /// Reads the maintenance again from the file, after a change to it.
+    fn reload(&self, key: &str) -> Result<bool, String> {
+        if !crate::settings::live(key) {
+            return Ok(false);
+        }
+        let config = crate::config::Config::load(&self.path)?;
+        *self.maintenance.write().unwrap_or_else(|e| e.into_inner()) =
+            config.maintenance.effective();
+        Ok(true)
+    }
+}
+
+impl grafeno_query::SettingsStore for FileSettings {
+    fn list(&self) -> Result<Vec<(String, Value)>, String> {
+        crate::settings::list(&self.path)
+    }
+
+    fn set(&self, key: &str, value: &Value) -> Result<bool, String> {
+        crate::settings::set(&self.path, key, value)?;
+        self.reload(key)
+    }
+
+    fn reset(&self, key: &str) -> Result<(bool, bool), String> {
+        let was = crate::settings::unset(&self.path, key)?;
+        Ok((was, self.reload(key)?))
+    }
+}
+
 /// A request body read from a blocking thread as it arrives: a task sends
 /// its frames through a bounded channel (the load setting the pace), and a
 /// body over `limit` bytes ends with an error.
@@ -4206,12 +4261,14 @@ pub(crate) fn check_statement(
         }
     }
     let denied = missing.filter(|_| needs.explain);
+    let settings = caller.is_owner().then(|| state.settings_store()).flatten();
     let limits = grafeno_query::Limits {
         cancel: Some(cancel),
         visible: (!caller.is_owner())
             .then(|| grafeno_query::NamespaceFilter::new(move |ns| caller.may(ns, Role::Read))),
         access: Some(context),
         view: view.clone(),
+        settings,
         ..state.limits.clone()
     };
     Ok(Checked {

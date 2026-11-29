@@ -618,6 +618,7 @@ impl QueryConfig {
             visible: None,
             access: None,
             view: None,
+            settings: None,
         }
     }
 }

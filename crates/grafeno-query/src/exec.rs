@@ -690,6 +690,68 @@ fn run_events(
 }
 
 /// `CREATE INDEX`, `DROP INDEX`, `SHOW INDEXES` and the constraint forms.
+/// `SHOW SETTINGS` and `ALTER SERVER`: on a server, by an owner.
+fn run_settings(schema: &Schema, limits: &Limits) -> Result<QueryResult, QueryError> {
+    let owner = limits.access.as_ref().is_none_or(|access| access.superuser);
+    let Some(settings) = limits.settings.as_ref().filter(|_| owner) else {
+        return Err(QueryError::runtime(
+            "the server's settings are read and changed by its owners, on a server started from a settings file",
+        ));
+    };
+    let result = |columns: &[&str], rows: Vec<Vec<Value>>| QueryResult {
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        rows,
+        stats: WriteStats::default(),
+        profile: None,
+        trace: None,
+    };
+    let applied = |live: bool| {
+        Value::Str(
+            if live {
+                "now"
+            } else {
+                "when the server restarts"
+            }
+            .into(),
+        )
+    };
+    match schema {
+        Schema::ShowSettings => {
+            let rows = settings
+                .0
+                .list()
+                .map_err(QueryError::runtime)?
+                .into_iter()
+                .map(|(key, value)| vec![Value::Str(key), Value::from_json(&value)])
+                .collect();
+            Ok(result(&["key", "value"], rows))
+        }
+        Schema::Server(crate::ast::ServerOp::Set { key, value }) => {
+            let live = settings.0.set(key, value).map_err(QueryError::runtime)?;
+            Ok(result(
+                &["key", "value", "applied"],
+                vec![vec![
+                    Value::Str(key.clone()),
+                    Value::from_json(value),
+                    applied(live),
+                ]],
+            ))
+        }
+        Schema::Server(crate::ast::ServerOp::Reset { key }) => {
+            let (was, live) = settings.0.reset(key).map_err(QueryError::runtime)?;
+            Ok(result(
+                &["key", "reset", "applied"],
+                vec![vec![
+                    Value::Str(key.clone()),
+                    Value::Bool(was),
+                    applied(live),
+                ]],
+            ))
+        }
+        _ => unreachable!("a settings statement"),
+    }
+}
+
 fn run_schema(
     read: &ReadTx,
     tx: Option<&mut WriteTx>,
@@ -709,6 +771,7 @@ fn run_schema(
         Schema::Access(access) => {
             crate::access::run(read, tx, access, params, limits.access.as_ref())
         }
+        Schema::ShowSettings | Schema::Server(_) => run_settings(schema, limits),
         Schema::Namespace(op) => {
             let tx = tx.ok_or_else(|| {
                 QueryError::runtime("namespace statements need a write transaction")
@@ -4755,6 +4818,13 @@ fn explain(
             Schema::Show { .. } => "list the indexes".into(),
             Schema::ShowNamespaces => "list the namespaces".into(),
             Schema::ShowAliases => "list the aliases".into(),
+            Schema::ShowSettings => "list the server's settings".into(),
+            Schema::Server(crate::ast::ServerOp::Set { key, .. }) => {
+                format!("set the setting {key}")
+            }
+            Schema::Server(crate::ast::ServerOp::Reset { key }) => {
+                format!("reset the setting {key}")
+            }
             Schema::Events(EventsOp::Show) => "list the event subscriptions".into(),
             Schema::Events(EventsOp::Create { name, .. }) => {
                 format!("create the event subscription {name:?}")

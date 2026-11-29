@@ -51,6 +51,22 @@ pub(crate) enum Schema {
     Access(crate::access::Access),
     /// Event subscriptions (16.10).
     Events(EventsOp),
+    /// `SHOW SETTINGS`: the server's settings.
+    ShowSettings,
+    /// `ALTER SERVER SET key = value` / `ALTER SERVER RESET key`.
+    Server(ServerOp),
+}
+
+/// A change to the server's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ServerOp {
+    Set {
+        key: String,
+        value: serde_json::Value,
+    },
+    Reset {
+        key: String,
+    },
 }
 
 /// `CREATE EVENT SUBSCRIPTION`, `DROP EVENT SUBSCRIPTION` and `SHOW EVENT
@@ -154,10 +170,13 @@ pub(crate) enum Mode {
 impl Statement {
     pub(crate) fn writes(&self) -> bool {
         match &self.schema {
+            // Settings live in the server's file, not in the database.
             Some(
                 Schema::Show { .. }
                 | Schema::ShowNamespaces
                 | Schema::ShowAliases
+                | Schema::ShowSettings
+                | Schema::Server(_)
                 | Schema::Events(EventsOp::Show),
             ) => false,
             Some(Schema::Access(access)) => access.writes(),

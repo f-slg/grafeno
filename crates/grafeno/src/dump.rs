@@ -407,20 +407,6 @@ impl Grafeno {
         Ok(out)
     }
 
-    /// Whether compacting the open file would give enough back to hold
-    /// requests for its passes: at least 256 MiB of free pages and a
-    /// quarter of the file (a pass over a large file with little to give
-    /// back held every request for most of a minute). Pages left partly
-    /// filled are for a maximum compaction at a quieter time.
-    pub(crate) fn compaction_worth_it(&self) -> Result<bool> {
-        let usage = self.storage_usage()?;
-        let (Some(file), Some(used)) = (usage.file_bytes, usage.allocated_bytes) else {
-            return Ok(false);
-        };
-        let free = file.saturating_sub(used);
-        Ok(free >= 256 << 20 && free * 4 >= file)
-    }
-
     /// Trains the dictionaries of `namespaces` and the migration that
     /// compresses the ones that have one (`None`: nothing to compress).
     fn compress_after_load(
@@ -551,10 +537,11 @@ impl crate::Writer {
     }
 
     /// [`Grafeno::finish_load`] through this writer: dictionaries trained
-    /// and values rewritten in its bulk lane, between other writes, then the
-    /// file compacted online in short passes (each holds the database a
-    /// moment; packing partly filled pages too took one pass of 38 s on a
-    /// file of 1.4 GiB, which held every request that long).
+    /// and values rewritten in its bulk lane, between other writes. It does
+    /// not compact: on a large file a pass holds every request for as long
+    /// as it takes (34 s to give back 2 GiB of a 4.3 GiB file), so a server
+    /// leaves the free pages to later writes and the rest to its nightly
+    /// compaction (`[maintenance]`).
     pub fn finish_load(&self, namespaces: &[String]) -> Result<LoadFinish> {
         let db = self.database();
         let mut out = LoadFinish::default();
@@ -571,9 +558,6 @@ impl crate::Writer {
                 let done = self.run_migration(&plan.id, &crate::RunControl::default())?;
                 out.compressed = compressed_by(&done);
             }
-        }
-        if db.path.is_some() && db.compaction_worth_it()? {
-            out.compaction = Some(db.compact_online(&crate::CompactOptions::default())?);
         }
         Ok(out)
     }

@@ -18,8 +18,12 @@ The `grafeno` binary serves and manages a Grafeno database (installers:
 - `grafeno doctor [--instance NAME]`: checks the settings and their
   permissions, the data folder, the database's layout, free disk space,
   the port and the service; exits with an error if a check fails.
-- `grafeno config init | path | token`: the settings file of an installed
-  server (`grafeno.toml`).
+- `grafeno config init | path | token | get | set | unset`: the settings
+  file of an installed server (`grafeno.toml`); `get`, `set` and `unset`
+  read and change one setting (`maintenance.window`) keeping the file's
+  comments, and refuse what the server would not take. Owners do the same
+  in GQ: `SHOW SETTINGS`, `ALTER SERVER SET key = value`, `ALTER SERVER
+  RESET key`.
 - `grafeno service install [--account "NT SERVICE\Grafeno"] | uninstall`:
   the Windows service (LocalSystem unless an account is given).
 - `grafeno mcp`: an MCP server over stdio, for agents (any MCP client).

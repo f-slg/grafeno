@@ -26,6 +26,7 @@ pub mod migrate;
 pub mod packaged;
 pub mod roles;
 pub mod service;
+pub mod settings;
 pub mod shell;
 pub mod storage_cli;
 pub mod studio;

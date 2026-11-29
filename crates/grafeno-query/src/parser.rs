@@ -7,7 +7,7 @@ use crate::access::{Access, Target, UserSet};
 use crate::ast::{
     BinOp, Clause, EventsOp, Expr, HyperPattern, Key, MapItem, Member, Mode, NamespaceOp,
     NodePattern, Pattern, PatternKind, ProcedureCall, Projection, Quantifier, Query, RelPattern,
-    RemoveItem, ReturnItem, Schema, SetItem, Statement, UnOp,
+    RemoveItem, ReturnItem, Schema, ServerOp, SetItem, Statement, UnOp,
 };
 use crate::lexer::{Spanned, Token, lex};
 use crate::value::Value;
@@ -558,6 +558,50 @@ impl Parser<'_> {
         }
     }
 
+    /// `SHOW SETTINGS`, `ALTER SERVER SET key = value` and `ALTER SERVER
+    /// RESET key`, if one starts here. A key is a name or a section and a
+    /// name (`maintenance.window`); a value is a literal (a map sets a
+    /// section whole).
+    fn server_statement(&mut self) -> Result<Option<Schema>, QueryError> {
+        if self.at_keyword("SHOW") && self.keyword_at(1, "SETTINGS") {
+            self.position += 2;
+            return Ok(Some(Schema::ShowSettings));
+        }
+        if !(self.at_keyword("ALTER") && self.keyword_at(1, "SERVER")) {
+            return Ok(None);
+        }
+        self.position += 2;
+        let set = if self.eat_keyword("SET") {
+            true
+        } else if self.eat_keyword("RESET") {
+            false
+        } else {
+            return Err(self.unexpected("SET key = value or RESET key after ALTER SERVER"));
+        };
+        let mut key = self.ident("the setting, such as maintenance.window")?;
+        if self.eat(&Token::Dot) {
+            key.push('.');
+            key.push_str(&self.ident("the setting's name after the section")?);
+        }
+        if !set {
+            return Ok(Some(Schema::Server(ServerOp::Reset { key })));
+        }
+        self.expect(Token::Eq, "= and the value")?;
+        let start = self.start();
+        let expr = self.expr()?;
+        let Some(value) = crate::plan::constant(&expr, None) else {
+            return Err(QueryError::at(
+                self.source,
+                start,
+                "a setting's value is a literal: a string, a number, a boolean, a list or a map",
+            ));
+        };
+        Ok(Some(Schema::Server(ServerOp::Set {
+            key,
+            value: value.to_json(),
+        })))
+    }
+
     /// `CREATE ALIAS`, `ALTER ALIAS` and `DROP ALIAS`, at their first word.
     fn alias_statement(&mut self) -> Result<NamespaceOp, QueryError> {
         if self.at_keyword("CREATE") {
@@ -799,6 +843,9 @@ impl Parser<'_> {
                 None
             }
         };
+        if let Some(schema) = self.server_statement()? {
+            return Ok(Some(schema));
+        }
         if let Some(op) = self.events_statement()? {
             return Ok(Some(Schema::Events(op)));
         }

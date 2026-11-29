@@ -706,6 +706,34 @@ enum ConfigCommand {
         #[arg(long)]
         rotate: bool,
     },
+    /// Print a setting (`maintenance.window`, a section such as
+    /// `maintenance`, or every one without a key); secrets are hidden.
+    Get {
+        key: Option<String>,
+        /// The settings file. Default: the system location.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a setting in the file, its comments kept, checked as the server
+    /// reads it: `grafeno config set maintenance.window 07:00-09:00`. The
+    /// value is JSON (`true`, `600`, `["*"]`, `{"compact": "window"}`) or,
+    /// when it is not, text. A running server takes its maintenance at once
+    /// through GQ (`ALTER SERVER SET`), anything else when it restarts.
+    Set {
+        key: String,
+        value: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Take a setting out of the file: its default applies again.
+    Unset {
+        key: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -1353,6 +1381,64 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Wrote {}.", path.display());
             }
             ConfigCommand::Path => println!("{}", config::default_path().display()),
+            ConfigCommand::Get { key, path, json } => {
+                use grafeno_server::settings;
+                let path = path.unwrap_or_else(config::default_path);
+                match key {
+                    Some(key) => match settings::get(&path, &key)? {
+                        Some(value) if json => {
+                            println!("{}", serde_json::to_string_pretty(&value)?)
+                        }
+                        Some(serde_json::Value::String(text)) => println!("{text}"),
+                        Some(value) => println!("{value}"),
+                        None => {
+                            return Err(format!(
+                                "{} does not give {key}: its default applies",
+                                path.display()
+                            )
+                            .into());
+                        }
+                    },
+                    None => {
+                        let all = settings::list(&path)?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&settings::as_map(all))?);
+                        } else {
+                            for (key, value) in all {
+                                println!("{key} = {value}");
+                            }
+                        }
+                    }
+                }
+            }
+            ConfigCommand::Set { key, value, path } => {
+                use grafeno_server::settings;
+                let path = path.unwrap_or_else(config::default_path);
+                let value =
+                    serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
+                settings::set(&path, &key, &value)?;
+                println!("{key} = {value} in {}", path.display());
+                println!(
+                    "{}",
+                    if settings::live(&key) {
+                        "A running server takes it with GQ `ALTER SERVER SET` or when it restarts."
+                    } else {
+                        "A running server takes it when it restarts."
+                    }
+                );
+            }
+            ConfigCommand::Unset { key, path } => {
+                use grafeno_server::settings;
+                let path = path.unwrap_or_else(config::default_path);
+                if settings::unset(&path, &key)? {
+                    println!(
+                        "{key} taken out of {}: its default applies (a running server: when it restarts).",
+                        path.display()
+                    );
+                } else {
+                    println!("{} does not give {key}.", path.display());
+                }
+            }
             ConfigCommand::Token { path, rotate } => {
                 let path = path.unwrap_or_else(config::default_path);
                 let config = Config::load(&path)?;

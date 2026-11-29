@@ -790,7 +790,7 @@ impl BackgroundConfig {
 /// Compacts the open file within the `[maintenance]` window (phase 11),
 /// once a window, when enough would come back. A pass holds the database:
 /// requests that come meanwhile wait for it.
-fn spawn_compaction(state: AppState, window: (u32, u32)) {
+fn spawn_compaction(state: AppState) {
     let index = {
         let mut runners = state.runners.lock().unwrap_or_else(|e| e.into_inner());
         runners.push(RunnerStatus {
@@ -800,13 +800,20 @@ fn spawn_compaction(state: AppState, window: (u32, u32)) {
         });
         runners.len() - 1
     };
-    let config = state.maintenance.clone();
-    let every = Duration::from_secs(config.check_every_secs.unwrap_or(300).max(10));
     tokio::spawn(async move {
         // Done in this window already: wait for the next one.
         let mut done = false;
         loop {
+            // The settings are read on each look: `ALTER SERVER SET` takes
+            // at once.
+            let config = state.maintenance();
+            let every = Duration::from_secs(config.check_every_secs.unwrap_or(300).max(10));
             tokio::time::sleep(every).await;
+            let config = state.maintenance();
+            let Ok(Some(window)) = config.window() else {
+                done = false;
+                continue;
+            };
             let minute = (Timestamp::now().as_micros() / 60_000_000).rem_euclid(1_440) as u32;
             if !crate::config::in_window(window, minute) {
                 done = false;
@@ -1172,9 +1179,8 @@ pub fn start(state: &AppState) {
             }
         });
     }
-    if let Ok(Some(window)) = state.maintenance.window() {
-        spawn_compaction(state.clone(), window);
-    }
+    // Always looking: the maintenance may be turned on while the server runs.
+    spawn_compaction(state.clone());
     let tasks: Vec<(String, &str)> = state
         .background
         .extract

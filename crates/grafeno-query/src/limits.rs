@@ -40,6 +40,32 @@ pub struct Limits {
     /// What the caller may see and change record by record (14.4): hidden
     /// nodes, edges and properties are absent; every record when `None`.
     pub view: Option<Arc<grafeno::View>>,
+    /// The server's settings, for `SHOW SETTINGS` and `ALTER SERVER`:
+    /// given by a server to its owners; refused when `None`.
+    pub settings: Option<Settings>,
+}
+
+/// What `SHOW SETTINGS` and `ALTER SERVER SET/RESET` read and change: a
+/// server's settings file.
+pub trait SettingsStore: Send + Sync {
+    /// Every setting the file gives, as dotted keys and values (secrets
+    /// hidden).
+    fn list(&self) -> Result<Vec<(String, serde_json::Value)>, String>;
+    /// Sets `key`; returns whether the running server took it at once.
+    fn set(&self, key: &str, value: &serde_json::Value) -> Result<bool, String>;
+    /// Takes `key` out of the file; returns whether it was there and
+    /// whether the running server took that at once.
+    fn reset(&self, key: &str) -> Result<(bool, bool), String>;
+}
+
+/// A [`SettingsStore`], shared.
+#[derive(Clone)]
+pub struct Settings(pub Arc<dyn SettingsStore>);
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Settings")
+    }
 }
 
 /// Which namespaces a caller may see.
@@ -76,6 +102,7 @@ impl Limits {
             visible: None,
             access: None,
             view: None,
+            settings: None,
         }
     }
 

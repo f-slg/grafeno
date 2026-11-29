@@ -15,16 +15,23 @@ kept first.
 
 ## Unreleased
 
+- **Added**: settings by command and by GQ, without editing the file:
+  `grafeno config get | set | unset` and, for owners, `SHOW SETTINGS`,
+  `ALTER SERVER SET key = value` and `ALTER SERVER RESET key`. The file
+  keeps its comments, a value the server would not take is refused, and
+  secrets are never shown. A running server takes its maintenance at
+  once; other settings when it restarts.
 - **Changed**: a server without a `[maintenance]` section compacts its
   file every night between 03:00 and 05:00 UTC, packing partly filled
   pages too, when at least 256 MiB and a quarter of the file would come
   back (free pages and, when packing, the space inside partly filled
   ones): what a bulk load leaves is given back at a quiet time. A section
   given is taken as it is; `compact = "off"` turns it off.
-- **Changed**: the finish of a load on a server compacts only when at
-  least 256 MiB and a quarter of the file are free pages: on a large file
-  with little to give back, a pass held every request for most of a
-  minute. Pages left partly filled wait for the nightly compaction.
+- **Changed**: the finish of a load on a server does not compact: on a
+  large file a pass holds every request for as long as it takes (34 s to
+  give back 2 GiB of a 4.3 GiB file). Free pages are used again by later
+  writes, and the nightly compaction gives back the rest. `grafeno
+  import`, which has the file alone, still compacts.
 - **Added**: a load finishes by itself. Once its records and indexes are
   in, `grafeno import` (JSON Lines, CSV, GraphML) and the server's
   imports train dictionaries on what was loaded, rewrite its values

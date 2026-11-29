@@ -73,7 +73,7 @@ pub use exec::{
     StatementKind, WriteStats, execute, execute_in, execute_in_transactions, execute_read,
     execute_read_with, execute_with, in_transactions, is_write, requirements, statement_kind,
 };
-pub use limits::{Limits, NamespaceFilter};
+pub use limits::{Limits, NamespaceFilter, Settings, SettingsStore};
 pub use parallel::{MIN_CANDIDATES, parallelism, set_parallelism};
 pub use temporal::Duration;
 pub use trace::{TRACE_BYTES, TRACE_EVENTS, TRACE_FORMAT};

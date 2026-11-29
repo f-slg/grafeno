@@ -741,6 +741,29 @@ min_free_percent = 25     # and at least this share of the file
 max_secs = 600            # no pass starts after this long
 ```
 
+Cualquier ajuste también se cambia sin editar el archivo, con un comando o
+con un script GQ:
+
+```bash
+grafeno config set maintenance.window 01:00-03:00
+grafeno config set maintenance '{"compact": "off"}'
+grafeno config get maintenance
+grafeno config unset maintenance        # vuelve al valor por defecto
+```
+
+```text
+SHOW SETTINGS;
+ALTER SERVER SET maintenance.window = '01:00-03:00';
+ALTER SERVER SET maintenance = {compact: 'window', window: '02:00-04:00', maximum: true};
+ALTER SERVER RESET maintenance;
+```
+
+Ambos conservan los comentarios del archivo y rechazan un valor que el
+servidor no aceptaría, dejando el archivo como estaba. Un servidor en
+marcha toma el mantenimiento al instante; los demás ajustes, al
+reiniciarse. `ALTER SERVER` es para propietarios; el token nunca se muestra
+y se cambia con `grafeno config token --rotate`.
+
 Un servidor en marcha también planifica y ejecuta migraciones en
 `/v1/storage/migrations` (propietarios), a través de su escritor, entre las
 demás escrituras. En un clúster, migra el archivo de cada miembro con su
