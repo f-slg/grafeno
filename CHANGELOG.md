@@ -22,10 +22,18 @@ kept first.
   that the load itself does none of it as it writes. Only namespaces with
   enough values for a dictionary are compressed, so a small load keeps
   the file's layout; compression off skips it. `grafeno import
-  --no-finish` and `?finish=false` leave the namespaces as loaded; the
-  server answers with what the finish did (`finish`).
+  --no-finish` and `?finish=false` leave the namespaces as loaded.
   `Grafeno::finish_load`, `Grafeno::import_finished` and their `Writer`
   counterparts in Rust.
+- **Added**: a server's import answers once its records are in, and they
+  can be read and written at once: the indexes it held back are declared
+  empty and built in the background, a chunk at a time between other
+  writes (`SHOW INDEXES` shows them `building`; writes keep them up to
+  date, reads use them once they are done, so a query never sees half an
+  index), and then the load is finished as above. It answers with
+  `finishing`. Value indexes of nodes (also fuzzy) build so; unique,
+  full-text and vector ones as before. `Writer::import_in_background`
+  in Rust; a lookup by name in an index still being built is refused.
 - **Changed**: planner statistics are built in the background over
   100,000 nodes and edges (it was a million): a first query on a
   namespace of a million records waited about a second for them.

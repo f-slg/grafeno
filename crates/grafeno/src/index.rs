@@ -92,6 +92,11 @@ pub struct IndexDef {
     /// namespace's indexing policy (phase 6).
     #[serde(default, skip_serializing_if = "crate::IndexOrigin::is_manual")]
     pub origin: crate::IndexOrigin,
+    /// A value index being filled in the background, and how far: writes
+    /// keep it up to date meanwhile, reads do not use it until it is done
+    /// (a vector index keeps this in [`crate::vindex::VectorSpec`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub building: Option<crate::vindex::Building>,
     /// Physical, read with the definition: a full-text index keeps the
     /// postings format (phase 9). Never stored, exported or replicated
     /// with it, and left out of comparisons.
@@ -121,6 +126,18 @@ impl IndexDef {
         } else {
             format!("{label}_{key}")
         }
+    }
+
+    /// Whether it can be filled in the background: an index of node
+    /// values (also fuzzy) that refuses nothing, so writes need not wait
+    /// for it to be complete.
+    pub fn builds_in_background(&self) -> bool {
+        !self.unique
+            && !self.required
+            && self.fulltext.is_none()
+            && self.vector.is_none()
+            && !self.edges
+            && !self.hyperedges
     }
 
     /// `Person_name_fuzzy`.
@@ -861,14 +878,38 @@ pub(crate) fn count_entries(
 }
 
 impl ReadTx {
-    /// The indexes of a namespace, in name order.
+    /// The indexes of a namespace that reads use, in name order: not the
+    /// value indexes still being filled in the background.
     pub fn index_defs(&self, ns: &str) -> Result<Vec<IndexDef>> {
+        let mut defs = self.all_index_defs(ns)?;
+        defs.retain(|def| def.building.is_none());
+        Ok(defs)
+    }
+
+    /// An error for an index still being built in the background: what it
+    /// holds so far would miss nodes.
+    fn refuse_building(&self, ns: &str, name: &str) -> Result<()> {
+        if self
+            .all_index_defs(ns)?
+            .iter()
+            .any(|def| def.name == name && def.building.is_some())
+        {
+            return Err(Error::Invalid(format!(
+                "index {name:?} is still being built; it is used once it is done"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Every index of a namespace, those being built too.
+    pub fn all_index_defs(&self, ns: &str) -> Result<Vec<IndexDef>> {
         defs_in(&self.indexes, &self.fulltext_stats, ns)
     }
 
-    /// The indexes with how many nodes each holds (counts every entry).
+    /// The indexes with how many nodes each holds (counts every entry);
+    /// those being built too.
     pub fn indexes(&self, ns: &str) -> Result<Vec<IndexInfo>> {
-        self.index_defs(ns)?
+        self.all_index_defs(ns)?
             .into_iter()
             .map(|def| {
                 let entries = if def.vector.is_some() {
@@ -924,6 +965,7 @@ impl ReadTx {
         range: &IndexRange,
         limit: usize,
     ) -> Result<Vec<NodeId>> {
+        self.refuse_building(ns, name)?;
         self.shared.index_uses.note(ns, name);
         let Some(view) = self.view() else {
             return lookup(&self.index_entries, ns, name, range, limit);
@@ -963,6 +1005,7 @@ impl ReadTx {
         range: Option<&IndexRange>,
         limit: usize,
     ) -> Result<Vec<NodeId>> {
+        self.refuse_building(ns, name)?;
         self.shared.index_uses.note(ns, name);
         let def = find_def(self.index_defs(ns)?, name)?;
         if def.kind() != RecordKind::Node {
@@ -1361,6 +1404,20 @@ impl WriteTx {
                 .insert((ns, def.name.as_str()), encode(&def)?.as_slice())
                 .map_err(storage)?;
             return self.embedding_count(ns, &def);
+        }
+        // To be built in the background (a bulk load on a server): declared
+        // now, empty, and filled a chunk at a time by `build_index_step`
+        // while writes keep it up to date. A replicated definition already
+        // being built is declared the same way.
+        if def.builds_in_background() && (self.background_builds || def.building.is_some()) {
+            let mut def = def;
+            def.building.get_or_insert_with(Default::default);
+            self.tx
+                .open_table(INDEXES)
+                .map_err(storage)?
+                .insert((ns, def.name.as_str()), encode(&def)?.as_slice())
+                .map_err(storage)?;
+            return Ok(0);
         }
         // Over many records, a value index is filled as the records are
         // read, in sorted runs, instead of reading every record with every

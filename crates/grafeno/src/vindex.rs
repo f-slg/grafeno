@@ -395,7 +395,7 @@ impl WriteTx {
             return Ok(None);
         };
         let Some(spec) = def.vector.as_ref() else {
-            return Ok(None);
+            return self.value_build_step(ns, def, chunk);
         };
         let Some(mut building) = spec.building.clone() else {
             return Ok(None);
@@ -450,6 +450,102 @@ impl WriteTx {
     }
 }
 
+impl WriteTx {
+    /// The next chunk of a value index built in the background: ten times
+    /// `chunk` nodes after the last one it indexed, read from the label
+    /// table a range at a time (never every id), each node's entries
+    /// written. When it reads fewer than that, the index is done and reads
+    /// start using it.
+    fn value_build_step(
+        &mut self,
+        ns: &str,
+        mut def: IndexDef,
+        chunk: usize,
+    ) -> Result<Option<BuildProgress>> {
+        let Some(mut building) = def.building.clone() else {
+            return Ok(None);
+        };
+        let chunk = chunk.max(1) * 10;
+        let start = building
+            .after
+            .map_or(0, |after| after.as_u128().saturating_add(1));
+        let mut next: Vec<u128> = Vec::new();
+        let mut full = false;
+        {
+            let labels = self.tx.open_table(NODE_LABELS).map_err(storage)?;
+            for label in def.labels() {
+                let mut taken = 0;
+                for item in labels
+                    .range((ns, label, start)..=(ns, label, u128::MAX))
+                    .map_err(storage)?
+                    .take(chunk)
+                {
+                    next.push(item.map_err(storage)?.0.value().2);
+                    taken += 1;
+                }
+                full |= taken == chunk;
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        let finished = !full && next.len() <= chunk;
+        next.truncate(chunk);
+        let defs = std::slice::from_ref(&def);
+        for id in &next {
+            let Some(node) = self.node(ns, NodeId::from_u128(*id))? else {
+                continue;
+            };
+            let entries = crate::index::record_entries(
+                defs,
+                crate::index::RecordKind::Node,
+                &node.labels,
+                &node.props,
+            );
+            let mut table = self
+                .tx
+                .open_table(crate::index::INDEX_ENTRIES)
+                .map_err(storage)?;
+            for (_, bytes) in entries {
+                table
+                    .insert((ns, def.name.as_str(), bytes.as_slice(), *id), ())
+                    .map_err(storage)?;
+            }
+        }
+        building.done += next.len() as u64;
+        building.after = next
+            .last()
+            .map(|id| NodeId::from_u128(*id))
+            .or(building.after);
+        let total = {
+            let counts = self
+                .tx
+                .open_table(crate::store::LABEL_COUNTS)
+                .map_err(storage)?;
+            let mut total = 0;
+            for label in def.labels() {
+                total += counts
+                    .get((ns, label))
+                    .map_err(storage)?
+                    .map_or(0, |count| count.value());
+            }
+            total
+        };
+        def.building = (!finished).then_some(building.clone());
+        self.tx
+            .open_table(crate::index::INDEXES)
+            .map_err(storage)?
+            .insert((ns, def.name.as_str()), encode(&def)?.as_slice())
+            .map_err(storage)?;
+        self.forget_index_defs();
+        Ok(Some(BuildProgress {
+            index: def.name.clone(),
+            done: building.done.min(total),
+            total,
+            finished,
+        }))
+    }
+}
+
 impl crate::Grafeno {
     /// Builds every vector index of `ns` still to be built, a chunk of
     /// `chunk` nodes per write transaction, so other writes go between
@@ -474,15 +570,18 @@ impl crate::Grafeno {
 }
 
 impl ReadTx {
-    /// The vector indexes of `ns` being built in the background.
+    /// The indexes of `ns` being built in the background (vector and
+    /// value indexes).
     pub fn pending_indexes(&self, ns: &str) -> Result<Vec<String>> {
         Ok(self
-            .index_defs(ns)?
+            .all_index_defs(ns)?
             .into_iter()
             .filter(|def| {
-                def.vector
-                    .as_ref()
-                    .is_some_and(|spec| spec.building.is_some())
+                def.building.is_some()
+                    || def
+                        .vector
+                        .as_ref()
+                        .is_some_and(|spec| spec.building.is_some())
             })
             .map(|def| def.name)
             .collect())

@@ -339,12 +339,12 @@ async fn administration_endpoints() {
         .unwrap();
     let response = other.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    // The load finished by itself: two nodes train no dictionary, and a
-    // database in memory is not compacted.
+    // The import answers with its records in and finishes in the
+    // background.
     let body: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["nodes"], 2);
-    assert_eq!(body["finish"]["dictionaries"], 0, "{body}");
+    assert_eq!(body["finishing"], true, "{body}");
     let (_, namespaces) = call(&other, "GET", "/v1/namespaces", None).await;
     assert_eq!(namespaces.as_array().unwrap().len(), 1);
     assert_eq!(

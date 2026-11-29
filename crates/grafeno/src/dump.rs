@@ -226,7 +226,8 @@ impl ReadTx {
                     description,
                 },
             )?;
-            for index in self.index_defs(ns)? {
+            for mut index in self.all_index_defs(ns)? {
+                index.building = None;
                 write_record(
                     out,
                     &Record::Index {
@@ -564,10 +565,33 @@ impl crate::Writer {
         Ok(out)
     }
 
+    /// [`Writer::import`](crate::Writer::import) that answers once the
+    /// records are durable: the indexes it held back that can be built in
+    /// the background are declared empty and filled a chunk at a time
+    /// afterwards (`build_index_step`), reads using them only when done, so
+    /// that a server keeps serving reads and writes meanwhile. Returns what
+    /// it moved and the namespaces it loaded.
+    pub fn import_in_background(
+        &self,
+        input: impl BufRead,
+        chunk: usize,
+    ) -> Result<(DumpStats, Vec<String>)> {
+        self.import_loading_with(input, chunk, true)
+    }
+
     fn import_loading(
         &self,
         input: impl BufRead,
         chunk: usize,
+    ) -> Result<(DumpStats, Vec<String>)> {
+        self.import_loading_with(input, chunk, false)
+    }
+
+    fn import_loading_with(
+        &self,
+        input: impl BufRead,
+        chunk: usize,
+        background: bool,
     ) -> Result<(DumpStats, Vec<String>)> {
         let state = std::sync::Arc::new(std::sync::Mutex::new(Import {
             defer_texts: true,
@@ -623,7 +647,10 @@ impl crate::Writer {
         let shared = state.clone();
         self.write_bulk(move |tx| {
             let mut import = shared.lock().expect("not poisoned").clone();
-            import.build_indexes(tx)?;
+            tx.background_builds = background;
+            let built = import.build_indexes(tx);
+            tx.background_builds = false;
+            built?;
             *shared.lock().expect("not poisoned") = import;
             Ok(())
         })?;

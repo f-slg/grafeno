@@ -184,6 +184,22 @@ impl Writes {
         self.local.import_finished(input, chunk)
     }
 
+    /// [`Writes::import`] that answers once the records are durable, the
+    /// indexes it held back built in the background
+    /// ([`grafeno::Writer::import_in_background`]).
+    pub fn import_in_background(
+        &self,
+        input: impl std::io::BufRead,
+        chunk: usize,
+    ) -> grafeno::Result<(grafeno::DumpStats, Vec<String>)> {
+        if self.cluster.is_some() {
+            return Err(grafeno::Error::Invalid(
+                "imports into a cluster are not supported yet: import into a single server and start the cluster from it".into(),
+            ));
+        }
+        self.local.import_in_background(input, chunk)
+    }
+
     /// The finish of a load of `ns` after a CSV or GraphML import.
     pub async fn finish_load(self: &Arc<Self>, ns: String) -> ApiResult<grafeno::LoadFinish> {
         let writes = self.clone();
@@ -635,10 +651,19 @@ fn build_indexes(state: &AppState) -> grafeno::Result<()> {
         }
     }
     drop(read);
+    // Steps for up to two seconds a round, each a write of its own.
+    let started = std::time::Instant::now();
     for (ns, name) in pending {
-        state
-            .writer
-            .write(move |tx| tx.build_index_step(&ns, &name, 2_000))?;
+        loop {
+            let (step_ns, step_name) = (ns.clone(), name.clone());
+            let progress = state
+                .writer
+                .write(move |tx| tx.build_index_step(&step_ns, &step_name, 2_000))?;
+            let finished = progress.is_none_or(|progress| progress.finished);
+            if finished || started.elapsed() > std::time::Duration::from_secs(2) {
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -3494,6 +3519,58 @@ struct Loaded<T: Serialize> {
     stats: T,
     #[serde(skip_serializing_if = "Option::is_none")]
     finish: Option<grafeno::LoadFinish>,
+    /// The load answered with its records in, and finishes in the
+    /// background: indexes being built (`SHOW INDEXES`: `building`), then
+    /// dictionaries, compressed values and a compacted file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    finishing: bool,
+}
+
+/// The finish of a load in the background: once the indexes it left to
+/// build are done, dictionaries, compression and compaction through the
+/// writer, while the server keeps serving.
+fn finish_in_background(state: AppState, namespaces: Vec<String>) {
+    tokio::spawn(async move {
+        let names = namespaces.clone();
+        let done = tokio::task::spawn_blocking(move || -> grafeno::Result<grafeno::LoadFinish> {
+            // The indexes the load left to build, a chunk at a time (the
+            // server's own round of index builds may take steps too: each
+            // goes on from where the last one stopped).
+            loop {
+                let read = state.db.begin_read()?;
+                let mut pending = Vec::new();
+                for ns in &names {
+                    for name in read.pending_indexes(ns)? {
+                        pending.push((ns.clone(), name));
+                    }
+                }
+                drop(read);
+                if pending.is_empty() {
+                    break;
+                }
+                for (ns, name) in pending {
+                    state
+                        .writer
+                        .write(move |tx| tx.build_index_step(&ns, &name, 2_000))?;
+                }
+            }
+            state.writer.local.finish_load(&names)
+        })
+        .await;
+        match done {
+            Ok(Ok(finish)) => eprintln!(
+                "grafeno: load of {} finished: {} dictionaries, {} values compressed",
+                namespaces.join(", "),
+                finish.dictionaries,
+                finish.compressed
+            ),
+            Ok(Err(error)) => eprintln!(
+                "grafeno: the finish of the load of {} stopped: {error}",
+                namespaces.join(", ")
+            ),
+            Err(_) => {}
+        }
+    });
 }
 
 async fn import(
@@ -3513,20 +3590,25 @@ async fn import(
     };
     let writer = state.writer.clone();
     let finish = params.finish;
-    let (stats, finish) = tokio::task::spawn_blocking(move || {
+    let (stats, loaded) = tokio::task::spawn_blocking(move || {
         if finish {
-            writer
-                .import_finished(body.as_ref(), chunk)
-                .map(|(stats, finish)| (stats, Some(finish)))
+            writer.import_in_background(body.as_ref(), chunk)
         } else {
             writer
                 .import(body.as_ref(), chunk)
-                .map(|stats| (stats, None))
+                .map(|stats| (stats, Vec::new()))
         }
     })
     .await
     .map_err(crate::http::joined)??;
-    Ok(Json(Loaded { stats, finish }))
+    if finish {
+        finish_in_background(state.clone(), loaded);
+    }
+    Ok(Json(Loaded {
+        stats,
+        finish: None,
+        finishing: finish,
+    }))
 }
 
 // ---------------------------------------------------------------- storage
@@ -4671,8 +4753,12 @@ async fn import_graphml(
         .writer
         .import_graphml(ns.clone(), body, options)
         .await?;
-    let finish = finish_after(&state, params, ns).await?;
-    Ok(Json(Loaded { stats, finish }))
+    let finishing = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded {
+        stats,
+        finish: None,
+        finishing,
+    }))
 }
 
 async fn import_nodes_csv(
@@ -4687,8 +4773,12 @@ async fn import_nodes_csv(
         .writer
         .import_nodes_csv(ns.clone(), body, options)
         .await?;
-    let finish = finish_after(&state, params, ns).await?;
-    Ok(Json(Loaded { stats, finish }))
+    let finishing = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded {
+        stats,
+        finish: None,
+        finishing,
+    }))
 }
 
 async fn import_edges_csv(
@@ -4703,8 +4793,12 @@ async fn import_edges_csv(
         .writer
         .import_edges_csv(ns.clone(), body, options)
         .await?;
-    let finish = finish_after(&state, params, ns).await?;
-    Ok(Json(Loaded { stats, finish }))
+    let finishing = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded {
+        stats,
+        finish: None,
+        finishing,
+    }))
 }
 
 async fn import_hyperedges_csv(
@@ -4719,20 +4813,21 @@ async fn import_hyperedges_csv(
         .writer
         .import_hyperedges_csv(ns.clone(), body, options)
         .await?;
-    let finish = finish_after(&state, params, ns).await?;
-    Ok(Json(Loaded { stats, finish }))
+    let finishing = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded {
+        stats,
+        finish: None,
+        finishing,
+    }))
 }
 
-/// The finish of a CSV or GraphML load, unless `finish=false`.
-async fn finish_after(
-    state: &AppState,
-    params: FinishParams,
-    ns: String,
-) -> ApiResult<Option<grafeno::LoadFinish>> {
-    if !params.finish {
-        return Ok(None);
+/// The finish of a CSV or GraphML load in the background, unless
+/// `finish=false`; whether it started.
+async fn finish_after(state: &AppState, params: FinishParams, ns: String) -> ApiResult<bool> {
+    if params.finish {
+        finish_in_background(state.clone(), vec![ns]);
     }
-    Ok(Some(state.writer.finish_load(ns).await?))
+    Ok(params.finish)
 }
 
 #[derive(Deserialize)]

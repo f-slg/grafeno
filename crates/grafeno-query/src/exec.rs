@@ -501,10 +501,11 @@ fn index_row(def: &IndexDef, entries: u64, uses: u64) -> Vec<Value> {
             .into(),
         ),
         Value::Str(
-            if def
-                .vector
-                .as_ref()
-                .is_some_and(|spec| spec.building.is_some())
+            if def.building.is_some()
+                || def
+                    .vector
+                    .as_ref()
+                    .is_some_and(|spec| spec.building.is_some())
             {
                 "building"
             } else {

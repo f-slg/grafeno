@@ -835,6 +835,7 @@ impl Grafeno {
             indexing_dirty: std::collections::HashSet::new(),
             indexing_decided: std::collections::HashSet::new(),
             deciding_indexes: true,
+            background_builds: false,
             keep_records: false,
             deferred_indexes: None,
             build_records: None,
@@ -1830,6 +1831,9 @@ pub struct WriteTx {
     pub(crate) indexing_decided: std::collections::HashSet<String>,
     /// Off while indexes are rebuilt: writes decide nothing.
     pub(crate) deciding_indexes: bool,
+    /// Indexes created while set that can be built in the background are
+    /// declared empty and filled later (a server's bulk load).
+    pub(crate) background_builds: bool,
     /// On while indexes are rebuilt: node and edge records stay as they are
     /// stored, so a rebuild changes no record's encoding.
     pub(crate) keep_records: bool,

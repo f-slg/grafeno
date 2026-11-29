@@ -267,6 +267,13 @@ impl ReadTx {
         let empty: &[u8] = &[];
         let mut index_stored = Print::default();
         let mut stored_counts: BTreeMap<String, u64> = BTreeMap::new();
+        // Indexes still being filled are checked once they are done.
+        let building: HashSet<String> = self
+            .all_index_defs(ns)?
+            .into_iter()
+            .filter(|def| def.building.is_some())
+            .map(|def| def.name)
+            .collect();
         for item in self
             .index_entries
             .range((ns, "", empty, 0u128)..)
@@ -276,6 +283,9 @@ impl ReadTx {
             let (key_ns, name, bytes, id) = key.value();
             if key_ns != ns {
                 break;
+            }
+            if building.contains(name) {
+                continue;
             }
             index_stored.add(&(name, bytes, id));
             *stored_counts.entry(name.to_owned()).or_default() += 1;
