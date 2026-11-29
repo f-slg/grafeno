@@ -15,6 +15,11 @@ kept first.
 
 ## Unreleased
 
+- **Changed**: an index built over more than a million records keeps its
+  sorted runs of entries apart and merges them at the end, so the index
+  is written in key order once: runs inserted one after another landed
+  all over the index, and on a large one each read and rewrote pages
+  scattered across the file. Memory stays at one run.
 - **Changed**: a count an index answers reads no record: `MATCH
   (n:Label) WHERE … RETURN count(n)` (or `{key: value}` in the pattern,
   or `count(*)`) is counted from the entries of the index its start reads

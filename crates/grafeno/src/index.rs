@@ -1864,9 +1864,13 @@ impl WriteTx {
     }
 
     /// Fills value index `def` (not full-text, vector or on hyperedges)
-    /// from the node or edge records of `ns`, read in key order, writing
-    /// its entries in sorted runs of at most `STREAM_RUN`: memory for one
-    /// run, not for every record. Returns the entries written.
+    /// from the node or edge records of `ns`, read in key order, with
+    /// memory for one run of at most `STREAM_RUN` entries: each full run is
+    /// sorted and kept in a table of its own, and the runs are merged at the
+    /// end, so the index is written in key order once (runs inserted one
+    /// after another land all over it, and on a large index each one reads
+    /// and rewrites pages scattered across the file). Returns the entries
+    /// written.
     fn fill_streamed(&mut self, ns: &str, def: &IndexDef) -> Result<u64> {
         let what = format!("{}s", def.kind().name());
         let records = self
@@ -1876,7 +1880,8 @@ impl WriteTx {
         let mut entries = self.tx.open_table(INDEX_ENTRIES).map_err(storage)?;
         let mut run: Vec<(Vec<u8>, u128, bool)> = Vec::new();
         let run_size = STREAM_RUN.load(std::sync::atomic::Ordering::Relaxed);
-        let mut written = 0;
+        let mut runs: Option<redb::Table<RunKey, u8>> = None;
+        let mut spilled = 0u32;
         for item in records.range((ns, 0u128)..).map_err(storage)? {
             let (key, value) = item.map_err(storage)?;
             if key.value().0 != ns {
@@ -1918,10 +1923,25 @@ impl WriteTx {
                 run.push((bytes, id, live));
             }
             if run.len() >= run_size {
-                written += write_run(&records, &mut entries, ns, def, &mut run, &what)?;
+                let table = match runs.as_mut() {
+                    Some(table) => table,
+                    None => runs.insert(self.tx.open_table(BUILD_RUNS).map_err(storage)?),
+                };
+                spill(table, spilled, &mut run)?;
+                spilled += 1;
             }
         }
-        written += write_run(&records, &mut entries, ns, def, &mut run, &what)?;
+        let Some(mut table) = runs else {
+            // One run: sorted and written as it is.
+            run.sort_unstable();
+            let sorted = run.into_iter();
+            return write_sorted(&records, &mut entries, ns, def, &what, sorted);
+        };
+        spill(&mut table, spilled, &mut run)?;
+        spilled += 1;
+        let written = merge_runs(&records, &mut entries, &table, ns, def, &what, spilled)?;
+        drop(table);
+        self.tx.delete_table(BUILD_RUNS).map_err(storage)?;
         Ok(written)
     }
 
@@ -2003,7 +2023,7 @@ pub(crate) type Records = Vec<(u128, Props, bool)>;
 /// `WriteTx::fill_streamed`); below, it reads them all and shares them
 /// with the other builds of a bulk load.
 static STREAM_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
-/// Entries a streamed build sorts and writes at a time (about 300 MiB).
+/// Entries a streamed build sorts and keeps at a time (about 300 MiB).
 static STREAM_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4_000_000);
 
 /// For tests: index builds over more than `records` records stream, in runs
@@ -2014,72 +2034,153 @@ pub fn stream_index_builds(records: u64, run: usize) {
     STREAM_RUN.store(run.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Writes a sorted run of a streamed build: for a unique index, each live
-/// entry is first checked against the same values in the run and in the
-/// runs written before (reading both records only then). Empties `run`.
-fn write_run(
+/// A sorted run of a streamed index build: its number, the entry's bytes
+/// and the record. The value is whether the record is current.
+type RunKey = (u32, &'static [u8], u128);
+/// The runs of the streamed index build under way, deleted when it ends,
+/// in the same transaction.
+const BUILD_RUNS: TableDefinition<RunKey, u8> = TableDefinition::new("index_build_runs");
+
+/// Sorts `run` and keeps it as run `number`. Empties `run`.
+fn spill(
+    table: &mut redb::Table<RunKey, u8>,
+    number: u32,
+    run: &mut Vec<(Vec<u8>, u128, bool)>,
+) -> Result<()> {
+    run.sort_unstable();
+    for (bytes, id, live) in run.drain(..) {
+        table
+            .insert((number, bytes.as_slice(), id), u8::from(live))
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Merges runs `0..count` into the index, in key order.
+fn merge_runs(
+    records: &impl ReadableTable<crate::store::RecordKey, &'static [u8]>,
+    entries: &mut redb::Table<IndexKey, ()>,
+    table: &redb::Table<RunKey, u8>,
+    ns: &str,
+    def: &IndexDef,
+    what: &str,
+    count: u32,
+) -> Result<u64> {
+    let empty: &[u8] = &[];
+    let mut cursors = Vec::with_capacity(count as usize);
+    for number in 0..count {
+        cursors.push(
+            table
+                .range((number, empty, 0u128)..(number + 1, empty, 0u128))
+                .map_err(storage)?,
+        );
+    }
+    // The next entry of each run, smallest first.
+    let mut heads = std::collections::BinaryHeap::new();
+    let next = |at: usize,
+                cursors: &mut Vec<redb::Range<'_, RunKey, u8>>|
+     -> Result<Option<std::cmp::Reverse<(Vec<u8>, u128, bool, usize)>>> {
+        Ok(match cursors[at].next() {
+            Some(item) => {
+                let (key, value) = item.map_err(storage)?;
+                let (_, bytes, id) = key.value();
+                Some(std::cmp::Reverse((
+                    bytes.to_vec(),
+                    id,
+                    value.value() == 1,
+                    at,
+                )))
+            }
+            None => None,
+        })
+    };
+    for at in 0..cursors.len() {
+        if let Some(head) = next(at, &mut cursors)? {
+            heads.push(head);
+        }
+    }
+    let merged = std::iter::from_fn(|| {
+        let std::cmp::Reverse((bytes, id, live, at)) = heads.pop()?;
+        match next(at, &mut cursors) {
+            Ok(Some(head)) => heads.push(head),
+            Ok(None) => {}
+            Err(error) => return Some(Err(error)),
+        }
+        Some(Ok((bytes, id, live)))
+    });
+    let mut failed = None;
+    let sorted = merged.map_while(|item| match item {
+        Ok(entry) => Some(entry),
+        Err(error) => {
+            failed = Some(error);
+            None
+        }
+    });
+    let written = write_sorted(records, entries, ns, def, what, sorted)?;
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(written),
+    }
+}
+
+/// Writes entries in key order into the index; a unique index checks each
+/// live entry against the live ones with the same bytes just before it
+/// (reading both records only then).
+fn write_sorted(
     records: &impl ReadableTable<crate::store::RecordKey, &'static [u8]>,
     entries: &mut redb::Table<IndexKey, ()>,
     ns: &str,
     def: &IndexDef,
-    run: &mut Vec<(Vec<u8>, u128, bool)>,
     what: &str,
+    sorted: impl Iterator<Item = (Vec<u8>, u128, bool)>,
 ) -> Result<u64> {
-    run.sort_unstable();
-    if def.unique {
-        let props_of = |id: u128| -> Result<Option<(Props, bool)>> {
-            Ok(match records.get((ns, id)).map_err(storage)? {
-                Some(value) if def.edges => {
-                    let edge: Edge = decode(value.value())?;
-                    let live = !edge.is_retracted();
-                    Some((edge.props, live))
-                }
-                Some(value) => Some((decode::<Node>(value.value())?.props, true)),
-                None => None,
-            })
-        };
-        let clash = |a: u128, b: u128| -> Result<()> {
-            if let (Some((first, true)), Some((second, true))) = (props_of(a)?, props_of(b)?)
-                && same_values(def, &first, &second)
-            {
-                return Err(Error::Invalid(format!(
-                    "cannot make {} unique: {what} {} and {} both have {}",
-                    def.describe(),
-                    record_name(def, a),
-                    record_name(def, b),
-                    values_of(def, &second)
-                )));
+    let props_of = |id: u128| -> Result<Option<(Props, bool)>> {
+        Ok(match records.get((ns, id)).map_err(storage)? {
+            Some(value) if def.edges => {
+                let edge: Edge = decode(value.value())?;
+                let live = !edge.is_retracted();
+                Some((edge.props, live))
             }
-            Ok(())
-        };
-        for (at, (bytes, id, live)) in run.iter().enumerate() {
-            if !*live {
-                continue;
+            Some(value) => Some((decode::<Node>(value.value())?.props, true)),
+            None => None,
+        })
+    };
+    let clash = |a: u128, b: u128| -> Result<()> {
+        if let (Some((first, true)), Some((second, true))) = (props_of(a)?, props_of(b)?)
+            && same_values(def, &first, &second)
+        {
+            return Err(Error::Invalid(format!(
+                "cannot make {} unique: {what} {} and {} both have {}",
+                def.describe(),
+                record_name(def, a),
+                record_name(def, b),
+                values_of(def, &second)
+            )));
+        }
+        Ok(())
+    };
+    let mut written = 0;
+    // The bytes of the last entry and the live records holding them.
+    let mut last: Vec<u8> = Vec::new();
+    let mut live_ids: Vec<u128> = Vec::new();
+    for (bytes, id, live) in sorted {
+        if def.unique {
+            if bytes != last {
+                last.clone_from(&bytes);
+                live_ids.clear();
             }
-            // Sorted: the same bytes earlier in the run are just before.
-            for (other_bytes, other, other_live) in run[..at].iter().rev() {
-                if other_bytes != bytes {
-                    break;
+            if live {
+                for other in &live_ids {
+                    clash(*other, id)?;
                 }
-                if *other_live {
-                    clash(*other, *id)?;
-                }
-            }
-            let low = (ns, def.name.as_str(), bytes.as_slice(), 0u128);
-            let high = (ns, def.name.as_str(), bytes.as_slice(), u128::MAX);
-            for item in entries.range(low..=high).map_err(storage)? {
-                let (key, _) = item.map_err(storage)?;
-                clash(key.value().3, *id)?;
+                live_ids.push(id);
             }
         }
-    }
-    for (bytes, id, _) in run.iter() {
         entries
-            .insert((ns, def.name.as_str(), bytes.as_slice(), *id), ())
+            .insert((ns, def.name.as_str(), bytes.as_slice(), id), ())
             .map_err(storage)?;
+        written += 1;
     }
-    let written = run.len() as u64;
-    run.clear();
     Ok(written)
 }
 

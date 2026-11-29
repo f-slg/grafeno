@@ -135,6 +135,16 @@ fn streamed_builds_match_builds_that_read_everything_first() {
     assert_eq!(lookups[1], vec!["C01234".to_owned()]);
     let report = streamed.begin_read().unwrap().check("a").unwrap();
     assert!(report.is_ok(), "{report:?}");
+    // The runs were merged and their table deleted with the build.
+    assert!(no_build_runs(&streamed));
+}
+
+fn no_build_runs(db: &Grafeno) -> bool {
+    !db.storage_tables()
+        .unwrap()
+        .tables
+        .iter()
+        .any(|(name, _)| name == "index_build_runs")
 }
 
 #[test]
@@ -163,6 +173,7 @@ fn a_streamed_unique_build_finds_a_duplicate_in_another_run() {
     assert!(refused.to_string().contains("cannot make"), "{refused}");
     assert!(refused.to_string().contains("SAME"), "{refused}");
     assert!(db.begin_read().unwrap().indexes("a").unwrap().is_empty());
+    assert!(no_build_runs(&db));
 
     // A key the index cannot hold on one item: refused the same way.
     let mut required = IndexDef::new("Item", "missing");
