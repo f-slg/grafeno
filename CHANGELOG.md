@@ -15,6 +15,10 @@ kept first.
 
 ## Unreleased
 
+- **Fixed**: `RETURN DISTINCT` and `WITH DISTINCT` right after a `MATCH`
+  fold its rows as they are made, as aggregates do, holding one row for
+  each distinct value: on a million nodes, `RETURN DISTINCT p.kind` held
+  every node first and stopped at the query's memory limit.
 - **Added**: settings by command and by GQ, without editing the file:
   `grafeno config get | set | unset` and, for owners, `SHOW SETTINGS`,
   `ALTER SERVER SET key = value` and `ALTER SERVER RESET key`. The file

@@ -108,6 +108,20 @@ impl Spec {
         })
     }
 
+    /// For a projection: [`Spec::new`], or, for `DISTINCT` without
+    /// aggregates, groups with none, one for each distinct row. Folded as
+    /// the rows are made, a `RETURN DISTINCT` holds its distinct rows
+    /// only, not every row it saw.
+    pub(crate) fn for_projection(items: &[(Expr, String)], distinct: bool) -> Option<Self> {
+        Self::new(items).or_else(|| {
+            (distinct && !items.is_empty()).then(|| Self {
+                items: items.to_vec(),
+                calls: Vec::new(),
+                grouped: true,
+            })
+        })
+    }
+
     /// Group keys and aggregate arguments of a batch, as columns. Reads
     /// nothing but the rows, so any thread can run it.
     pub(crate) fn columns(&self, ctx: &Context, rows: Vec<Row>) -> Result<Columns, QueryError> {

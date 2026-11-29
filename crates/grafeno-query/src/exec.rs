@@ -1708,8 +1708,8 @@ impl<'a> Runner<'a> {
                 self.record(clause.name(), details, flow.rows.len(), started);
                 continue;
             }
-            // A MATCH right before an aggregating RETURN or WITH folds its
-            // rows as it makes them.
+            // A MATCH right before an aggregating (or DISTINCT) RETURN or
+            // WITH folds its rows as it makes them.
             if let Some(spec) = self.folding_spec(clause, query.clauses.get(index + 1), &flow)? {
                 let mut groups = Groups::default();
                 flow = self.apply_folding(clause, flow, None, Some((&spec, &mut groups)), None)?;
@@ -2122,7 +2122,7 @@ impl<'a> Runner<'a> {
     }
 
     /// What to fold while matching, when `clause` is a (non-optional)
-    /// `MATCH` and `next` a RETURN or WITH with aggregates.
+    /// `MATCH` and `next` a RETURN or WITH with aggregates or DISTINCT.
     fn folding_spec(
         &self,
         clause: &Clause,
@@ -2141,6 +2141,7 @@ impl<'a> Runner<'a> {
             return Ok(None);
         };
         if !projection.star
+            && !projection.distinct
             && !projection
                 .items
                 .iter()
@@ -2156,7 +2157,7 @@ impl<'a> Runner<'a> {
             }
         }
         let (items, _) = projection_items(projection, &vars)?;
-        Ok(Spec::new(&items))
+        Ok(Spec::for_projection(&items, projection.distinct))
     }
 
     /// How many rows a RETURN needs from the clause before it: `SKIP + LIMIT`
@@ -4258,7 +4259,7 @@ fn project_folded(
     let mut output: Vec<(Vec<Value>, Row)> = Vec::new();
     if let Some(folded) = folded {
         output = folded;
-    } else if let Some(spec) = Spec::new(&items) {
+    } else if let Some(spec) = Spec::for_projection(&items, projection.distinct) {
         let mut groups = Groups::default();
         let mut rows = rows.into_iter().peekable();
         while rows.peek().is_some() {

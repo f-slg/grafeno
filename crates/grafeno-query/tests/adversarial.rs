@@ -354,3 +354,43 @@ fn nested_blocks_just_under_the_limit_run() {
             .unwrap();
     });
 }
+
+/// `RETURN DISTINCT` (and `WITH DISTINCT`) fold the rows as the match makes
+/// them: they hold the distinct rows, not every node they saw.
+#[test]
+fn distinct_holds_its_distinct_rows_only() {
+    let db = Grafeno::in_memory().unwrap();
+    let text = "x".repeat(2048);
+    db.write(|tx| {
+        for i in 0..2_000u64 {
+            tx.create_node(
+                NS,
+                NewNode::new("N")
+                    .prop("kind", ["a", "b", "c"][(i % 3) as usize])
+                    .prop("text", text.as_str()),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let small = Limits {
+        max_memory: Some(512 * 1024),
+        ..Limits::standard()
+    };
+    let run = |query: &str| execute_with(&db, NS, query, &Params::new(), &small);
+    // Every row held: over the limit.
+    let every = run("MATCH (n:N) RETURN n.kind").unwrap_err();
+    assert!(every.limit, "{}", every.message);
+    let distinct = run("MATCH (n:N) RETURN DISTINCT n.kind AS kind ORDER BY kind").unwrap();
+    let kinds: Vec<_> = distinct.rows.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(
+        kinds,
+        ["a", "b", "c"]
+            .map(|k| grafeno_query::Value::Str(k.into()))
+            .to_vec()
+    );
+    let with = run("MATCH (n:N) WITH DISTINCT n.kind AS kind RETURN count(kind)").unwrap();
+    assert_eq!(with.rows, vec![vec![grafeno_query::Value::Int(3)]]);
+    let none = run("MATCH (n:N) WHERE n.kind = 'z' RETURN DISTINCT n.kind").unwrap();
+    assert!(none.rows.is_empty());
+}

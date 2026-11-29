@@ -268,7 +268,7 @@ pub fn execute_part(
     // The time of the latest MATCH, as on one server.
     let edges = runner.time.clone();
     let ctx = runner.ctx(&edges);
-    let data = if let Some(spec) = Spec::new(&items) {
+    let data = if let Some(spec) = Spec::for_projection(&items, projection.distinct) {
         let groups = match folded {
             Some(groups) => groups,
             None => {
@@ -359,7 +359,7 @@ pub fn merge_parts(
     let ctx = runner.ctx(&edges);
     let (items, columns) = projection_items(projection, &vars)?;
     let bad = || QueryError::runtime("a part of a split query is malformed");
-    let (columns, rows) = if let Some(spec) = Spec::new(&items) {
+    let (columns, rows) = if let Some(spec) = Spec::for_projection(&items, projection.distinct) {
         let mut total = Groups::default();
         for partial in &partials {
             let groups = Groups::from_wire(&spec, &partial.data["groups"])?;
