@@ -333,11 +333,16 @@ enum Command {
         db: FileArgs,
         /// Export file, or `-` for standard input (CSV: the nodes file).
         input: PathBuf,
-        /// Load in chunks of 20,000 records with a single flush at the end:
-        /// faster for large exports, but an error leaves the chunks before
-        /// it in place.
+        /// Load in chunks of 20,000 records, made durable every million
+        /// records or minute: faster for large exports, but an error leaves
+        /// the chunks before it in place.
         #[arg(long)]
         bulk: bool,
+        /// Leave the namespaces as loaded: by default, once the records and
+        /// indexes are in, dictionaries are trained on them, their values
+        /// rewritten compressed and the file compacted.
+        #[arg(long)]
+        no_finish: bool,
         #[arg(long, value_enum, default_value = "jsonl")]
         format: Format,
         /// The namespace that CSV and GraphML go into.
@@ -2194,6 +2199,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             namespace,
             edges,
             hyperedges,
+            no_finish,
             ..
         } if format != Format::Jsonl => {
             let ns = namespace.ok_or("CSV and GraphML go into one namespace: give --namespace")?;
@@ -2230,6 +2236,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "imported {} nodes, {} edges and {} hyperedges into {ns}; {} skipped",
                 stats.nodes, stats.edges, stats.hyperedges, stats.failed
             );
+            if !no_finish {
+                print_finish(&db.finish_load(std::slice::from_ref(&ns))?);
+            }
         }
         Command::Export {
             db,
@@ -2252,7 +2261,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Import {
-            db, input, bulk, ..
+            db,
+            input,
+            bulk,
+            no_finish,
+            ..
         } => {
             let db = db.open()?;
             let options = if bulk {
@@ -2260,18 +2273,24 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 grafeno::ImportOptions::default()
             };
-            let stats = if input.as_os_str() == "-" {
-                db.import_with(std::io::stdin().lock(), &options)?
+            let input: Box<dyn std::io::BufRead> = if input.as_os_str() == "-" {
+                Box::new(std::io::stdin().lock())
             } else {
-                db.import_with(
-                    std::io::BufReader::new(std::fs::File::open(input)?),
-                    &options,
-                )?
+                Box::new(std::io::BufReader::new(std::fs::File::open(input)?))
+            };
+            let (stats, finish) = if no_finish {
+                (db.import_with(input, &options)?, None)
+            } else {
+                let (stats, finish) = db.import_finished(input, &options)?;
+                (stats, Some(finish))
             };
             eprintln!(
                 "imported {} namespaces, {} nodes, {} edges",
                 stats.namespaces, stats.nodes, stats.edges
             );
+            if let Some(finish) = finish {
+                print_finish(&finish);
+            }
         }
     }
     Ok(())
@@ -2353,4 +2372,28 @@ fn service_command(command: ServiceCommand) -> Result<(), Box<dyn std::error::Er
          `systemctl enable --now grafeno` (or use install.sh --service)."
             .into(),
     )
+}
+
+/// What the finish of a load did, on standard error.
+fn print_finish(finish: &grafeno::LoadFinish) {
+    let mut parts = Vec::new();
+    if finish.dictionaries > 0 {
+        parts.push(format!("{} dictionaries trained", finish.dictionaries));
+    }
+    if finish.compressed > 0 {
+        parts.push(format!("{} values compressed", finish.compressed));
+    }
+    if let Some(compaction) = &finish.compaction
+        && let (Some(before), Some(after)) = (compaction.before, compaction.after)
+    {
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        parts.push(format!(
+            "file compacted, {:.1} → {:.1} MiB",
+            mib(before),
+            mib(after)
+        ));
+    }
+    if !parts.is_empty() {
+        eprintln!("finished: {}", parts.join(", "));
+    }
 }

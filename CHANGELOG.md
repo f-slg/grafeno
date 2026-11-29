@@ -15,6 +15,20 @@ kept first.
 
 ## Unreleased
 
+- **Added**: a load finishes by itself. Once its records and indexes are
+  in, `grafeno import` (JSON Lines, CSV, GraphML) and the server's
+  imports train dictionaries on what was loaded, rewrite its values
+  compressed and compact the file, partly filled pages packed too, so
+  that the load itself does none of it as it writes. Only namespaces with
+  enough values for a dictionary are compressed, so a small load keeps
+  the file's layout; compression off skips it. `grafeno import
+  --no-finish` and `?finish=false` leave the namespaces as loaded; the
+  server answers with what the finish did (`finish`).
+  `Grafeno::finish_load`, `Grafeno::import_finished` and their `Writer`
+  counterparts in Rust.
+- **Changed**: planner statistics are built in the background over
+  100,000 nodes and edges (it was a million): a first query on a
+  namespace of a million records waited about a second for them.
 - **Changed**: an index built over more than a million records keeps its
   sorted runs of entries apart and merges them at the end, so the index
   is written in key order once: runs inserted one after another landed

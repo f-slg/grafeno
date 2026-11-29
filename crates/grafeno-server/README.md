@@ -133,7 +133,7 @@ They open the file directly (stop the server first):
 | `grafeno rebuild --db F (-n NS... \| --all)` | Rebuilds indexes and counters from the records.             |
 | `grafeno export --db F [-n NS]... [-o FILE]` | JSON Lines export (standard output by default).             |
 | `grafeno extract --db F -n NS` (`--all`, `--force`) | Reads new and changed texts and links what they mention; prints what waits for review. |
-| `grafeno import --db F FILE`              | Imports an export (`-` reads standard input), all or nothing; `--bulk` loads large exports in chunks. |
+| `grafeno import --db F FILE`              | Imports an export (`-` reads standard input), all or nothing; `--bulk` loads large exports in chunks. Then, by default, trains dictionaries on what it loaded, rewrites its values compressed and compacts the file (`--no-finish` leaves it as loaded); CSV and GraphML too. |
 | `grafeno vacuum --db F` (`--maximum`)     | Compacts the file and gives the space deletes freed back; `--maximum` also packs partly filled pages. A running server compacts itself: `POST /v1/storage/compact`. |
 | `grafeno storage stats --db F` (`--namespaces`) | What each table and the file take, free and fragmented space. |
 | `grafeno storage status --db F`           | The file, the work pending (space to give back, namespaces without dictionaries or a policy) and every migration. |
@@ -397,7 +397,7 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `DELETE` | `/v1/aliases/{name}`                  |                                                         | 204; the namespace stays      |
 | `GET`    | `/v1/backup`                          |                                                         | the whole database file, consistent (owners) |
 | `GET`    | `/v1/export`                          | `?ns=a,b` (all by default)                              | JSON Lines                    |
-| `POST`   | `/v1/import`                          | JSON Lines (up to 1 GiB); `?bulk=true` loads in chunks between other writes | `{namespaces, nodes, edges}`  |
+| `POST`   | `/v1/import`                          | JSON Lines (up to 1 GiB); `?bulk=true` loads in chunks between other writes; then dictionaries, compressed values and a compacted file (`?finish=false` skips) | `{namespaces, nodes, edges, finish}`  |
 | `GET`    | `/v1/{ns}/stats`                      |                                                         | statistics                    |
 | `POST`   | `/v1/{ns}/compact`                    | `?index=` (a vector index; the namespace's own vectors without it) | rebuilds that vector graph (`update` on the namespace: whoever writes it): `{vectors, dangling_before, unreachable_before, unreachable_after}` |
 | `GET`    | `/v1/{ns}/vectors/health`             |                                                         | `[{index, dimension, vectors, removed, repaired, churn, building}]`: each vector graph's removals since it was built (`churn` = removed / vectors), from its metadata alone |
@@ -467,7 +467,7 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `GET`    | `/v1/{ns}/hyperedges/{id}/history/{key}` |                                                      | the same, of a hyperedge |
 | `GET`    | `/v1/{ns}/export.graphml`             |                                                         | the namespace as GraphML (retracted facts left out) |
 | `GET`    | `/v1/{ns}/export/nodes.csv`, `/export/edges.csv`, `/export/hyperedges.csv` |                    | as CSV, with typed headers (`name:int`, `:LABEL`); hyperedges with their participants as JSON in `:PARTICIPANTS` |
-| `POST`   | `/v1/{ns}/import/graphml`, `/import/nodes.csv`, `/import/edges.csv`, `/import/hyperedges.csv` | the file (admin) | `{nodes, edges, hyperedges, failed, errors}` (`hyperedges` when some were written); Grafeno ids update, other ids map to new nodes; written 2,000 records a transaction in the writer's bulk lane (single servers only) |
+| `POST`   | `/v1/{ns}/import/graphml`, `/import/nodes.csv`, `/import/edges.csv`, `/import/hyperedges.csv` | the file (admin) | `{nodes, edges, hyperedges, failed, errors}` (`hyperedges` when some were written); Grafeno ids update, other ids map to new nodes; written 2,000 records a transaction in the writer's bulk lane (single servers only), then finished as `/v1/import` (`finish`; `?finish=false` skips) |
 | `GET`    | `/v1/{ns}/changes`                    | `?since=&limit=`; `Accept: text/event-stream` or `?stream=true` for a stream | `{changes, last, oldest, gap}`, or server-sent events (`id` = sequence number; resume with `Last-Event-ID`) |
 | `GET`    | `/v1/{ns}/events/{name}`              | `?since=&limit=`; `Accept: text/event-stream` or `?stream=true` for a stream | the events of a subscription with their values: `{changes, last, oldest, gap, through}` (continue after `through`), or server-sent events named `event`; needs `read` and `events` |
 | `POST`   | `/v1/{ns}/ingest`                     | NDJSON: `{"key", "node": {…}}` or `{"key", "edge": {from, label, to, …}}` per line; ends may be `$key` | `{lines, nodes, edges, duplicates, failed, errors}`; a key sent again writes nothing |

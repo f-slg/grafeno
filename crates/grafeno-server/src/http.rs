@@ -169,6 +169,30 @@ impl Writes {
         self.local.import(input, chunk)
     }
 
+    /// [`Writes::import`] and then the finish of a load (dictionaries,
+    /// compressed values, a compacted file), through the bulk lane.
+    pub fn import_finished(
+        &self,
+        input: impl std::io::BufRead,
+        chunk: usize,
+    ) -> grafeno::Result<(grafeno::DumpStats, grafeno::LoadFinish)> {
+        if self.cluster.is_some() {
+            return Err(grafeno::Error::Invalid(
+                "imports into a cluster are not supported yet: import into a single server and start the cluster from it".into(),
+            ));
+        }
+        self.local.import_finished(input, chunk)
+    }
+
+    /// The finish of a load of `ns` after a CSV or GraphML import.
+    pub async fn finish_load(self: &Arc<Self>, ns: String) -> ApiResult<grafeno::LoadFinish> {
+        let writes = self.clone();
+        tokio::task::spawn_blocking(move || writes.local.finish_load(&[ns]))
+            .await
+            .map_err(crate::http::joined)?
+            .map_err(ApiError::from)
+    }
+
     /// [`grafeno::Writer::import_nodes_csv`]: through the bulk lane (single servers
     /// only, as [`Writes::import`]).
     pub async fn import_nodes_csv(
@@ -3445,13 +3469,38 @@ struct ImportParams {
     /// Load in chunks (faster; an error keeps the chunks before it).
     #[serde(default)]
     bulk: bool,
+    /// Once loaded, train dictionaries, compress and compact (the default);
+    /// `false` leaves the namespaces as loaded.
+    #[serde(default = "yes")]
+    finish: bool,
+}
+
+/// Whether a CSV or GraphML import finishes its load (the default).
+#[derive(Deserialize)]
+struct FinishParams {
+    #[serde(default = "yes")]
+    finish: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// What an import answers: what it moved and, when it finished the load,
+/// what that did.
+#[derive(Serialize)]
+struct Loaded<T: Serialize> {
+    #[serde(flatten)]
+    stats: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finish: Option<grafeno::LoadFinish>,
 }
 
 async fn import(
     State(state): State<AppState>,
     Params(params): Params<ImportParams>,
     request: Request,
-) -> ApiResult<Json<grafeno::DumpStats>> {
+) -> ApiResult<Json<Loaded<grafeno::DumpStats>>> {
     let body = axum::body::to_bytes(request.into_body(), IMPORT_LIMIT)
         .await
         .map_err(|error| ApiError::bad_request(format!("cannot read the export: {error}")))?;
@@ -3463,10 +3512,21 @@ async fn import(
         usize::MAX
     };
     let writer = state.writer.clone();
-    let stats = tokio::task::spawn_blocking(move || writer.import(body.as_ref(), chunk))
-        .await
-        .map_err(crate::http::joined)??;
-    Ok(Json(stats))
+    let finish = params.finish;
+    let (stats, finish) = tokio::task::spawn_blocking(move || {
+        if finish {
+            writer
+                .import_finished(body.as_ref(), chunk)
+                .map(|(stats, finish)| (stats, Some(finish)))
+        } else {
+            writer
+                .import(body.as_ref(), chunk)
+                .map(|stats| (stats, None))
+        }
+    })
+    .await
+    .map_err(crate::http::joined)??;
+    Ok(Json(Loaded { stats, finish }))
 }
 
 // ---------------------------------------------------------------- storage
@@ -4602,48 +4662,77 @@ fn import_options() -> grafeno::InterchangeOptions {
 async fn import_graphml(
     State(state): State<AppState>,
     Path(ns): Path<String>,
+    Params(params): Params<FinishParams>,
     request: Request,
-) -> ApiResult<Json<grafeno::InterchangeStats>> {
+) -> ApiResult<Json<Loaded<grafeno::InterchangeStats>>> {
     let body = interchange_body(request).await?;
     let options = import_options();
-    let stats = state.writer.import_graphml(ns, body, options).await?;
-    Ok(Json(stats))
+    let stats = state
+        .writer
+        .import_graphml(ns.clone(), body, options)
+        .await?;
+    let finish = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded { stats, finish }))
 }
 
 async fn import_nodes_csv(
     State(state): State<AppState>,
     Path(ns): Path<String>,
+    Params(params): Params<FinishParams>,
     request: Request,
-) -> ApiResult<Json<grafeno::InterchangeStats>> {
+) -> ApiResult<Json<Loaded<grafeno::InterchangeStats>>> {
     let body = interchange_body(request).await?;
     let options = import_options();
-    let stats = state.writer.import_nodes_csv(ns, body, options).await?;
-    Ok(Json(stats))
+    let stats = state
+        .writer
+        .import_nodes_csv(ns.clone(), body, options)
+        .await?;
+    let finish = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded { stats, finish }))
 }
 
 async fn import_edges_csv(
     State(state): State<AppState>,
     Path(ns): Path<String>,
+    Params(params): Params<FinishParams>,
     request: Request,
-) -> ApiResult<Json<grafeno::InterchangeStats>> {
+) -> ApiResult<Json<Loaded<grafeno::InterchangeStats>>> {
     let body = interchange_body(request).await?;
     let options = import_options();
-    let stats = state.writer.import_edges_csv(ns, body, options).await?;
-    Ok(Json(stats))
+    let stats = state
+        .writer
+        .import_edges_csv(ns.clone(), body, options)
+        .await?;
+    let finish = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded { stats, finish }))
 }
 
 async fn import_hyperedges_csv(
     State(state): State<AppState>,
     Path(ns): Path<String>,
+    Params(params): Params<FinishParams>,
     request: Request,
-) -> ApiResult<Json<grafeno::InterchangeStats>> {
+) -> ApiResult<Json<Loaded<grafeno::InterchangeStats>>> {
     let body = interchange_body(request).await?;
     let options = import_options();
     let stats = state
         .writer
-        .import_hyperedges_csv(ns, body, options)
+        .import_hyperedges_csv(ns.clone(), body, options)
         .await?;
-    Ok(Json(stats))
+    let finish = finish_after(&state, params, ns).await?;
+    Ok(Json(Loaded { stats, finish }))
+}
+
+/// The finish of a CSV or GraphML load, unless `finish=false`.
+async fn finish_after(
+    state: &AppState,
+    params: FinishParams,
+    ns: String,
+) -> ApiResult<Option<grafeno::LoadFinish>> {
+    if !params.finish {
+        return Ok(None);
+    }
+    Ok(Some(state.writer.finish_load(ns).await?))
 }
 
 #[derive(Deserialize)]

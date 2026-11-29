@@ -139,6 +139,28 @@ impl RawRecord {
     }
 }
 
+/// What [`Grafeno::finish_load`] did after a load.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LoadFinish {
+    /// Dictionaries trained on what the load brought.
+    pub dictionaries: u64,
+    /// Values rewritten compressed.
+    pub compressed: u64,
+    /// The compaction after (a database in a file).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<crate::Compaction>,
+}
+
+/// The values a migration rewrote.
+fn compressed_by(migration: &crate::Migration) -> u64 {
+    migration
+        .steps
+        .iter()
+        .filter(|step| step.kind == crate::StepKind::Reencode)
+        .map(|step| step.done)
+        .sum()
+}
+
 /// How much an export or import moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DumpStats {
@@ -345,6 +367,87 @@ impl Grafeno {
 
     /// [`Grafeno::import`] with options, such as bulk loading in chunks.
     pub fn import_with(&self, input: impl BufRead, options: &ImportOptions) -> Result<DumpStats> {
+        self.import_loading(input, options).map(|(stats, _)| stats)
+    }
+
+    /// [`Grafeno::import_with`], then [`Grafeno::finish_load`] over the
+    /// namespaces it loaded: what `grafeno import` does by default.
+    pub fn import_finished(
+        &self,
+        input: impl BufRead,
+        options: &ImportOptions,
+    ) -> Result<(DumpStats, LoadFinish)> {
+        let (stats, loaded) = self.import_loading(input, options)?;
+        let finish = self.finish_load(&loaded)?;
+        Ok((stats, finish))
+    }
+
+    /// Leaves namespaces just loaded as compact as the database keeps them,
+    /// once their records and indexes are in, so that a load does not do it
+    /// as it writes: dictionaries are trained on what they hold and their
+    /// values rewritten compressed (unless compression is off, and only
+    /// where a dictionary could be trained: a few values gain nothing and
+    /// would give the file a newer layout), then the file is compacted,
+    /// partly filled pages packed too (a file only).
+    pub fn finish_load(&self, namespaces: &[String]) -> Result<LoadFinish> {
+        let mut out = LoadFinish::default();
+        if let Some(options) = self.compress_after_load(namespaces, &mut out)? {
+            let plan = self.plan_migration(&options)?;
+            self.start_migration(&plan)?;
+            let done = self.run_migration(&plan.id, &crate::RunControl::default())?;
+            out.compressed = compressed_by(&done);
+        }
+        if self.path.is_some() {
+            out.compaction = Some(self.compact_online(&crate::CompactOptions {
+                maximum: true,
+                ..crate::CompactOptions::default()
+            })?);
+        }
+        Ok(out)
+    }
+
+    /// Trains the dictionaries of `namespaces` and the migration that
+    /// compresses the ones that have one (`None`: nothing to compress).
+    fn compress_after_load(
+        &self,
+        namespaces: &[String],
+        out: &mut LoadFinish,
+    ) -> Result<Option<crate::MigrationOptions>> {
+        if namespaces.is_empty() || self.compression() == crate::Compression::Off {
+            return Ok(None);
+        }
+        out.dictionaries = self
+            .train_dictionaries(&crate::TrainOptions {
+                namespaces: namespaces.to_vec(),
+                ..crate::TrainOptions::default()
+            })?
+            .len() as u64;
+        Ok(self.compressible(namespaces)?)
+    }
+
+    /// The migration that compresses those of `namespaces` with a trained
+    /// dictionary.
+    fn compressible(&self, namespaces: &[String]) -> Result<Option<crate::MigrationOptions>> {
+        let mut with: Vec<String> = self
+            .dictionaries()?
+            .into_iter()
+            .map(|dictionary| dictionary.namespace)
+            .filter(|ns| namespaces.contains(ns))
+            .collect();
+        with.sort();
+        with.dedup();
+        Ok((!with.is_empty()).then(|| crate::MigrationOptions {
+            namespaces: with,
+            encoding: Some(crate::Encoding::Compressed),
+            ..crate::MigrationOptions::default()
+        }))
+    }
+
+    fn import_loading(
+        &self,
+        input: impl BufRead,
+        options: &ImportOptions,
+    ) -> Result<(DumpStats, Vec<String>)> {
         let Some(chunk) = options.chunk else {
             return self.write(|tx| {
                 let mut import = Import {
@@ -416,6 +519,56 @@ impl crate::Writer {
     /// durability and the import flushes at the end. An error leaves the
     /// chunks before it in place.
     pub fn import(&self, input: impl BufRead, chunk: usize) -> Result<DumpStats> {
+        self.import_loading(input, chunk).map(|(stats, _)| stats)
+    }
+
+    /// [`Writer::import`](crate::Writer::import), then the finish of
+    /// [`Grafeno::finish_load`] through this writer's bulk lane: what a
+    /// server's import does by default.
+    pub fn import_finished(
+        &self,
+        input: impl BufRead,
+        chunk: usize,
+    ) -> Result<(DumpStats, LoadFinish)> {
+        let (stats, loaded) = self.import_loading(input, chunk)?;
+        let finish = self.finish_load(&loaded)?;
+        Ok((stats, finish))
+    }
+
+    /// [`Grafeno::finish_load`] through this writer: dictionaries trained
+    /// and values rewritten in its bulk lane, between other writes, then the
+    /// file compacted online (each pass holds the database a moment).
+    pub fn finish_load(&self, namespaces: &[String]) -> Result<LoadFinish> {
+        let db = self.database();
+        let mut out = LoadFinish::default();
+        if !namespaces.is_empty() && db.compression() != crate::Compression::Off {
+            out.dictionaries = self
+                .train_dictionaries(&crate::TrainOptions {
+                    namespaces: namespaces.to_vec(),
+                    ..crate::TrainOptions::default()
+                })?
+                .len() as u64;
+            if let Some(options) = db.compressible(namespaces)? {
+                let plan = db.plan_migration(&options)?;
+                db.start_migration(&plan)?;
+                let done = self.run_migration(&plan.id, &crate::RunControl::default())?;
+                out.compressed = compressed_by(&done);
+            }
+        }
+        if db.path.is_some() {
+            out.compaction = Some(db.compact_online(&crate::CompactOptions {
+                maximum: true,
+                ..crate::CompactOptions::default()
+            })?);
+        }
+        Ok(out)
+    }
+
+    fn import_loading(
+        &self,
+        input: impl BufRead,
+        chunk: usize,
+    ) -> Result<(DumpStats, Vec<String>)> {
         let state = std::sync::Arc::new(std::sync::Mutex::new(Import {
             defer_texts: true,
             defer_indexes: true,
@@ -632,13 +785,14 @@ impl Import {
         Ok(())
     }
 
-    fn finish(self) -> Result<DumpStats> {
+    fn finish(self) -> Result<(DumpStats, Vec<String>)> {
         if !self.header {
             return Err(Error::Invalid("the export is empty".into()));
         }
-        Ok(DumpStats {
+        let stats = DumpStats {
             namespaces: self.namespaces.len(),
             ..self.stats
-        })
+        };
+        Ok((stats, self.namespaces.into_iter().collect()))
     }
 }

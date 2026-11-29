@@ -95,7 +95,8 @@ async fn csv_and_graphml_imports_go_through_the_bulk_lane() {
     }
     let request = Request::builder()
         .method("POST")
-        .uri("/v1/csv/import/nodes.csv")
+        // Without the finish of the load, which writes in the same lane.
+        .uri("/v1/csv/import/nodes.csv?finish=false")
         .header(header::CONTENT_TYPE, "text/csv")
         .body(Body::from(csv))
         .unwrap();

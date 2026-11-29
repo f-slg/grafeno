@@ -33,8 +33,10 @@ use crate::store::{Adj, AdjKey, storage};
 
 /// The most common values kept per index.
 pub const COMMON_VALUES: usize = 64;
-/// Over this many nodes and edges, statistics are built in the background.
-pub const BACKGROUND_RECORDS: u64 = 1_000_000;
+/// Over this many nodes and edges, statistics are built in the background
+/// (building them reads every index entry: about a second for a million
+/// records, which a first query should not wait for).
+pub const BACKGROUND_RECORDS: u64 = 100_000;
 static BACKGROUND_AT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(BACKGROUND_RECORDS);
 

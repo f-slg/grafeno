@@ -81,7 +81,7 @@ pub use db::{
     HYPEREDGE_LAYOUT, NUMBERS_LAYOUT, OpenOptions, POSTINGS_LAYOUT, ReadTx, SCHEMA_VERSION,
     WriteTx, upgrade_copies, upgrade_copy_path,
 };
-pub use dump::{DumpStats, EXPORT_FORMAT, EXPORT_VERSION, ImportOptions, Record};
+pub use dump::{DumpStats, EXPORT_FORMAT, EXPORT_VERSION, ImportOptions, LoadFinish, Record};
 pub use find::{Cmp, Filter, Find, FindPage, IndexPosition, MAX_FIND_LIMIT, OrderBy, ValueKind};
 pub use fulltext::{
     Analyzer, Fragment, Fulltext, FulltextFormat, FulltextHit, Fusion, SearchHit, SearchMode,
