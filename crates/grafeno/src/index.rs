@@ -2056,6 +2056,9 @@ fn spill(
     Ok(())
 }
 
+/// The next entry of a run in a merge: bytes, record, current, run.
+type Head = std::cmp::Reverse<(Vec<u8>, u128, bool, usize)>;
+
 /// Merges runs `0..count` into the index, in key order.
 fn merge_runs(
     records: &impl ReadableTable<crate::store::RecordKey, &'static [u8]>,
@@ -2077,23 +2080,22 @@ fn merge_runs(
     }
     // The next entry of each run, smallest first.
     let mut heads = std::collections::BinaryHeap::new();
-    let next = |at: usize,
-                cursors: &mut Vec<redb::Range<'_, RunKey, u8>>|
-     -> Result<Option<std::cmp::Reverse<(Vec<u8>, u128, bool, usize)>>> {
-        Ok(match cursors[at].next() {
-            Some(item) => {
-                let (key, value) = item.map_err(storage)?;
-                let (_, bytes, id) = key.value();
-                Some(std::cmp::Reverse((
-                    bytes.to_vec(),
-                    id,
-                    value.value() == 1,
-                    at,
-                )))
-            }
-            None => None,
-        })
-    };
+    let next =
+        |at: usize, cursors: &mut Vec<redb::Range<'_, RunKey, u8>>| -> Result<Option<Head>> {
+            Ok(match cursors[at].next() {
+                Some(item) => {
+                    let (key, value) = item.map_err(storage)?;
+                    let (_, bytes, id) = key.value();
+                    Some(std::cmp::Reverse((
+                        bytes.to_vec(),
+                        id,
+                        value.value() == 1,
+                        at,
+                    )))
+                }
+                None => None,
+            })
+        };
     for at in 0..cursors.len() {
         if let Some(head) = next(at, &mut cursors)? {
             heads.push(head);
