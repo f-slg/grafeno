@@ -15,6 +15,16 @@ kept first.
 
 ## Unreleased
 
+- **Changed**: a server without a `[maintenance]` section compacts its
+  file every night between 03:00 and 05:00 UTC, packing partly filled
+  pages too, when at least 256 MiB and a quarter of the file would come
+  back (free pages and, when packing, the space inside partly filled
+  ones): what a bulk load leaves is given back at a quiet time. A section
+  given is taken as it is; `compact = "off"` turns it off.
+- **Changed**: the finish of a load on a server compacts only when at
+  least 256 MiB and a quarter of the file are free pages: on a large file
+  with little to give back, a pass held every request for most of a
+  minute. Pages left partly filled wait for the nightly compaction.
 - **Added**: a load finishes by itself. Once its records and indexes are
   in, `grafeno import` (JSON Lines, CSV, GraphML) and the server's
   imports train dictionaries on what was loaded, rewrite its values

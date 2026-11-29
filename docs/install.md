@@ -692,12 +692,16 @@ grafeno storage apply --config /etc/grafeno/grafeno.toml --vector-links ids --ve
 A running server also compacts its file without stopping: `POST
 /v1/storage/compact` (owners) compacts it now, and a maintenance window
 does it on its own when enough would come back. A pass holds the database
-for a moment (under half a second on a file of 272 MiB): requests that
-come meanwhile wait for it, none fails.
+for a moment (under half a second on a file of 272 MiB, longer on a file of
+several GiB): requests that come meanwhile wait for it, none fails.
+Without a `[maintenance]` section, a server compacts every night between
+03:00 and 05:00 UTC, packing the pages a bulk load leaves partly filled
+too, when at least 256 MiB and a quarter of the file would come back; a
+section given is taken as it is (`compact = "off"` turns it off).
 
 ```toml
 [maintenance]
-compact = "window"        # off by default
+compact = "window"        # without a section: every night, pages packed
 window = "03:00-05:00"    # UTC; it may run past midnight
 min_free_mib = 256        # only when at least this much would come back
 min_free_percent = 25     # and at least this share of the file

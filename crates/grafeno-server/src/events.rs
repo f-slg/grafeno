@@ -823,7 +823,12 @@ fn spawn_compaction(state: AppState, window: (u32, u32)) {
                     let (Some(file), Some(used)) = (usage.file_bytes, usage.allocated_bytes) else {
                         return Ok(None);
                     };
-                    let free = file.saturating_sub(used);
+                    // What would come back: free pages, and the space
+                    // inside partly filled ones when they are packed too.
+                    let mut free = file.saturating_sub(used);
+                    if config2.maximum {
+                        free += usage.fragmented_bytes;
+                    }
                     let enough = free >= config2.min_free_mib.unwrap_or(256) << 20
                         && free * 100 >= file * config2.min_free_percent.unwrap_or(25);
                     if !enough {

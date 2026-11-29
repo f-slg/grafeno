@@ -725,11 +725,16 @@ Un servidor en marcha también compacta su archivo sin detenerse: `POST
 ventana de mantenimiento lo hace por su cuenta cuando se recuperaría
 bastante. Una pasada retiene la base de datos un momento (menos de medio
 segundo en un archivo de 272 MiB): las peticiones que llegan mientras tanto
-la esperan, ninguna falla.
+la esperan, ninguna falla (en un archivo de varios GiB una pasada dura
+más). Sin una sección `[maintenance]`, el servidor compacta cada noche entre
+las 03:00 y las 05:00 UTC, juntando también las páginas que una carga
+masiva deja medio llenas, cuando se recuperarían al menos 256 MiB y una
+cuarta parte del archivo; una sección dada se toma tal cual (`compact =
+"off"` lo desactiva).
 
 ```toml
 [maintenance]
-compact = "window"        # off by default
+compact = "window"        # without a section: every night, pages packed
 window = "03:00-05:00"    # UTC; it may run past midnight
 min_free_mib = 256        # only when at least this much would come back
 min_free_percent = 25     # and at least this share of the file

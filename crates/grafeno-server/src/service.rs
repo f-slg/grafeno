@@ -122,7 +122,7 @@ impl ServerSettings {
             transactions: config.transactions.settings(),
             audit: config.audit.retention(),
             background: config.background.clone(),
-            maintenance: config.maintenance.clone(),
+            maintenance: config.maintenance.effective(),
             cluster: config.cluster.clone(),
             auth: config.auth.config(),
         }

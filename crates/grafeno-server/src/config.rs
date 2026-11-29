@@ -39,7 +39,8 @@
 //! [indexing]
 //! mode = "automatic"     # of namespaces without one: automatic, manual or hybrid
 //!
-//! [maintenance]          # compaction of the open file (off by default)
+//! [maintenance]          # compaction of the open file; without this section,
+//!                        # every night 03:00-05:00 UTC with pages packed
 //! compact = "window"     # "off", or compact within the window below
 //! window = "03:00-05:00" # UTC; a pass holds the database, requests wait
 //! min_free_mib = 256     # only when at least this much would come back
@@ -419,7 +420,8 @@ pub struct StorageConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintenanceConfig {
-    /// `off` (the default) or `window`.
+    /// `off` or `window`. Without a `[maintenance]` section the server
+    /// compacts every night (see [`MaintenanceConfig::effective`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact: Option<CompactMode>,
     /// `HH:MM-HH:MM`, in UTC (it may run past midnight: `23:00-02:00`).
@@ -451,9 +453,29 @@ pub enum CompactMode {
     Window,
 }
 
+/// The window of the nightly compaction a server does by default.
+pub const DEFAULT_WINDOW: &str = "03:00-05:00";
+
 impl MaintenanceConfig {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// What the server does: as given, or, with nothing given (no
+    /// `[maintenance]` section), a compaction every night in
+    /// [`DEFAULT_WINDOW`] (UTC) that packs partly filled pages too, when
+    /// enough would come back: a bulk load leaves pages half full, which
+    /// only such a compaction gives back, and a long pass is best at night.
+    pub fn effective(&self) -> Self {
+        if !self.is_empty() {
+            return self.clone();
+        }
+        Self {
+            compact: Some(CompactMode::Window),
+            window: Some(DEFAULT_WINDOW.into()),
+            maximum: true,
+            ..Self::default()
+        }
     }
 
     /// The window as minutes of the day, start and end, when it is on.
@@ -947,5 +969,30 @@ mod tests {
         let config: Config =
             toml::from_str("addr = \"[::1]:7810\"\ncors_origins = [\"*\"]").unwrap();
         assert_eq!(config.local_url(), "http://[::1]:7810");
+    }
+
+    #[test]
+    fn without_a_maintenance_section_the_server_compacts_every_night() {
+        let config: Config = toml::from_str("").unwrap();
+        let maintenance = config.maintenance.effective();
+        assert_eq!(maintenance.compact, Some(CompactMode::Window));
+        assert!(maintenance.maximum);
+        assert_eq!(maintenance.window().unwrap(), Some((3 * 60, 5 * 60)));
+        // A section given is taken as it is.
+        let config: Config = toml::from_str(
+            "[maintenance]
+compact = \"off\"",
+        )
+        .unwrap();
+        assert_eq!(config.maintenance.effective().window().unwrap(), None);
+        let config: Config = toml::from_str(
+            "[maintenance]
+compact = \"window\"
+window = \"01:00-02:00\"",
+        )
+        .unwrap();
+        let given = config.maintenance.effective();
+        assert!(!given.maximum);
+        assert_eq!(given.window().unwrap(), Some((60, 120)));
     }
 }
