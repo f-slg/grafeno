@@ -846,7 +846,8 @@ async fn queries_over_their_limits_fail_cleanly() {
         &app,
         "POST",
         "/v1/q/query",
-        Some(json!({ "query": "MATCH (n:N) RETURN count(n)" })),
+        // A condition makes it walk: a bare count comes from the counters.
+        Some(json!({ "query": "MATCH (n:N) WHERE n.i > 0 RETURN count(n)" })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");

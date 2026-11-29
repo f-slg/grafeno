@@ -566,6 +566,15 @@ pub(crate) struct Shared {
     pub(crate) changes: crate::changes::Hub,
     /// The planner's statistics per namespace.
     pub(crate) planner: crate::planstats::Cache,
+    /// The database, for work that reads it in the background (planner
+    /// statistics of a large namespace); weak, so it never keeps it open.
+    pub(crate) gate: std::sync::OnceLock<std::sync::Weak<crate::db::Gate>>,
+    /// Set when the database closes: background work stops at its next
+    /// check, and closing waits for it, so the file is always closed
+    /// cleanly (a process that left while a thread held it made the next
+    /// opening repair the whole file: half an hour on 30 GiB).
+    pub(crate) background_stop: std::sync::atomic::AtomicBool,
+    pub(crate) background: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Whether commits append to the replication log.
     pub(crate) replication: std::sync::atomic::AtomicBool,
     /// How much of the audit log is kept (14.5).
@@ -603,6 +612,9 @@ impl Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            gate: std::sync::OnceLock::new(),
+            background_stop: std::sync::atomic::AtomicBool::new(false),
+            background: Mutex::default(),
             generation: AtomicU64::new(0),
             projections: Mutex::default(),
             fulltext_terms: Mutex::default(),

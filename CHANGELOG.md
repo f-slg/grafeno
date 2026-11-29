@@ -15,6 +15,26 @@ kept first.
 
 ## Unreleased
 
+- **Changed**: `MATCH (n:Label) RETURN count(n)` (or `count(*)`, or
+  without a label) is answered from the label's counter instead of
+  reading every node: 8 ms instead of 5 minutes on 22.6 million records.
+  Only a bare count, read by a reader who sees every record; anything
+  more (a condition, `DISTINCT`, a view) reads the nodes as before, and
+  so do the limits on reads it is measured against.
+- **Changed**: the planner's statistics of a namespace over a million
+  nodes and edges are built on a thread of their own, and the query that
+  asked plans without them, as before they existed, instead of waiting:
+  a first query on 22.6 million records waited 35 seconds (several
+  minutes from a cold disk) while every index was read twice. They are
+  also built in one pass over each index, the bucket bounds from a
+  uniform sample of 65,536 values (exact for smaller indexes). Closing
+  the database stops that thread and waits for it, so the file is always
+  closed cleanly.
+- **Changed**: `grafeno storage stats` (and `GET /v1/storage`, `grafeno
+  storage status`) read each table's pages once instead of twice: the
+  pages in use are the tables' own, without redb's second walk of the
+  whole file. `grafeno storage stats --quick` lists each table's entries
+  and the file's size without reading any page, at once on any file.
 - **Fixed**: a bulk import (`grafeno import --bulk`, `POST
   /v1/import?bulk=true`) made its chunks durable only at the end, so a
   process killed midway left the file as it was before: a load of 22.6

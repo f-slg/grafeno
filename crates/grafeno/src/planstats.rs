@@ -6,7 +6,11 @@
 //! rebuilt when the namespace drifts from them (nodes or edges added or
 //! removed beyond a tenth, an index created or dropped), or on demand with
 //! [`ReadTx::analyze`]. While one reader rebuilds them, the others plan
-//! with the previous ones.
+//! with the previous ones. Over [`BACKGROUND_RECORDS`] records they are
+//! built on a thread of their own and the reader that asked plans without
+//! them: building them reads every index entry once, which over 22.6
+//! million records took minutes, and a first query should not wait for
+//! that.
 //!
 //! For each value index: entries, distinct values, the most common values
 //! with their counts, and equal-depth buckets (each holds the same number
@@ -30,6 +34,20 @@ use crate::store::{Adj, AdjKey, storage};
 
 /// The most common values kept per index.
 pub const COMMON_VALUES: usize = 64;
+/// Over this many nodes and edges, statistics are built in the background.
+pub const BACKGROUND_RECORDS: u64 = 1_000_000;
+static BACKGROUND_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(BACKGROUND_RECORDS);
+
+/// For tests: planner statistics of namespaces over `records` nodes and
+/// edges are built in the background (process-wide).
+#[doc(hidden)]
+pub fn planner_stats_in_background(records: u64) {
+    BACKGROUND_AT.store(records, std::sync::atomic::Ordering::Relaxed);
+}
+/// Index values kept to place the bucket bounds: every value of a smaller
+/// index (exact bounds), a uniform sample of a larger one.
+const BOUND_SAMPLE: usize = 65_536;
 /// Equal-depth buckets per index.
 pub const BUCKETS: usize = 64;
 
@@ -340,6 +358,43 @@ impl ReadTx {
                 _ if entry.building => return Ok(entry.stats.clone()),
                 _ => entry.building = true,
             }
+            if nodes + edges > BACKGROUND_AT.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(gate) = self.shared.gate.get().and_then(std::sync::Weak::upgrade)
+            {
+                let shared = self.shared.clone();
+                let name = ns.to_owned();
+                let spawned = std::thread::Builder::new()
+                    .name("grafeno-planner-stats".into())
+                    .spawn(move || {
+                        let built = crate::Grafeno::read_from(&gate, &shared).and_then(|read| {
+                            let defs = read.index_defs(&name)?;
+                            build(&read, &name, nodes, edges, &defs)
+                        });
+                        drop(gate);
+                        let mut entries = shared
+                            .planner
+                            .entries
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let entry = entries.entry(name).or_default();
+                        entry.building = false;
+                        if let Ok(stats) = built {
+                            entry.stats = Some(Arc::new(stats));
+                        }
+                    });
+                if let Ok(thread) = spawned {
+                    let mut threads = self
+                        .shared
+                        .background
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    threads.retain(|thread| !thread.is_finished());
+                    threads.push(thread);
+                    drop(threads);
+                    // The previous ones, however old, or none yet.
+                    return Ok(entry.stats.clone());
+                }
+            }
         }
         let built = build(self, ns, nodes, edges, &defs);
         let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,11 +463,17 @@ fn build(
                 .map_err(storage)?
                 .map_or(0, |guard| guard.value());
         }
-        indexes.push(index_stats(&read.index_entries, ns, def, label_nodes)?);
+        indexes.push(index_stats(
+            &read.index_entries,
+            ns,
+            def,
+            label_nodes,
+            &read.shared.background_stop,
+        )?);
     }
     let mut by_label: HashMap<String, EdgeLabelStats> = HashMap::new();
     for (table, outgoing) in [(&read.out, true), (&read.inn, false)] {
-        for (label, count, nodes) in adjacency_stats(table, ns)? {
+        for (label, count, nodes) in adjacency_stats(table, ns, &read.shared.background_stop)? {
             let entry = by_label
                 .entry(label.clone())
                 .or_insert_with(|| EdgeLabelStats {
@@ -455,11 +516,22 @@ fn index_range<'t>(
 
 /// Two passes over the index: values and their counts, then the bucket
 /// bounds (every `entries / BUCKETS`th entry).
+/// An error once the database is closing (checked every 65,536 entries).
+fn stopping(stop: &std::sync::atomic::AtomicBool, at: u64) -> Result<()> {
+    if at.is_multiple_of(65_536) && stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(grafeno_core::Error::Invalid(
+            "the database is closing".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn index_stats(
     table: &impl ReadableTable<IndexKey, ()>,
     ns: &str,
     def: &IndexDef,
     label_nodes: u64,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<IndexStats> {
     let mut entries = 0u64;
     let mut distinct = 0u64;
@@ -477,10 +549,32 @@ fn index_stats(
         }
     };
     let mut run: Option<(Vec<u8>, u64)> = None;
+    let mut sample: Vec<Vec<u8>> = Vec::new();
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let (mut first, mut last): (Option<Vec<u8>>, Vec<u8>) = (None, Vec::new());
     for item in index_range(table, ns, &def.name)? {
         let (key, _) = item.map_err(storage)?;
         let value = key.value().2;
         entries += 1;
+        stopping(stop, entries)?;
+        if first.is_none() {
+            first = Some(value.to_vec());
+        }
+        last.clear();
+        last.extend_from_slice(value);
+        if sample.len() < BOUND_SAMPLE {
+            sample.push(value.to_vec());
+        } else {
+            // Reservoir sampling: each value seen so far is kept with the
+            // same chance.
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let at = (seed >> 1) % entries;
+            if (at as usize) < BOUND_SAMPLE {
+                sample[at as usize] = value.to_vec();
+            }
+        }
         match &mut run {
             Some((current, count)) if current.as_slice() == value => *count += 1,
             _ => {
@@ -502,21 +596,25 @@ fn index_stats(
     common.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut bounds = Vec::new();
     if entries > 0 {
-        let buckets = (BUCKETS as u64).min(entries);
+        // A small index's values were all kept, in order; a sample of a
+        // large one is sorted, and its ends are the index's own.
+        if entries as usize > BOUND_SAMPLE {
+            sample.sort_unstable();
+        }
+        let kept = sample.len() as u64;
+        let buckets = (BUCKETS as u64).min(kept);
         let mut next = 0u64;
-        let mut last = Vec::new();
-        for (at, item) in (0u64..).zip(index_range(table, ns, &def.name)?) {
-            let (key, _) = item.map_err(storage)?;
-            let value = key.value().2;
+        for (at, value) in (0u64..).zip(sample.iter()) {
             if at == next {
-                bounds.push(value.to_vec());
-                next = (bounds.len() as u64 * entries / buckets).min(entries - 1);
+                bounds.push(value.clone());
+                next = (bounds.len() as u64 * kept / buckets).min(kept - 1);
                 if next == at {
                     next += 1;
                 }
             }
-            last.clear();
-            last.extend_from_slice(value);
+        }
+        if let (Some(bound), Some(first)) = (bounds.first_mut(), first) {
+            *bound = first;
         }
         if bounds.last() != Some(&last) || bounds.len() == 1 {
             bounds.push(last);
@@ -548,10 +646,14 @@ fn index_stats(
 fn adjacency_stats(
     table: &impl ReadableTable<AdjKey, Adj>,
     ns: &str,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<(String, u64, u64)>> {
+    let mut seen = 0u64;
     let mut counts: HashMap<String, (u64, u64)> = HashMap::new();
     let mut previous: Option<(u128, String)> = None;
     for item in table.range((ns, 0u128, "", 0u128)..).map_err(storage)? {
+        seen += 1;
+        stopping(stop, seen)?;
         let (key, _) = item.map_err(storage)?;
         let (key_ns, node, label, _) = key.value();
         if key_ns != ns {

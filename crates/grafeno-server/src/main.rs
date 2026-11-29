@@ -951,6 +951,10 @@ enum StorageAction {
         /// Also count each namespace's records (reads all of them).
         #[arg(long)]
         namespaces: bool,
+        /// Only the entries of each table and the file's size, reading no
+        /// page: immediate on a file of any size.
+        #[arg(long, conflicts_with = "namespaces")]
+        quick: bool,
         /// Print JSON instead of tables.
         #[arg(long)]
         json: bool,
@@ -1640,6 +1644,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     db,
                     config,
                     namespaces,
+                    quick,
                     json,
                 },
         } => {
@@ -1659,6 +1664,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 },
             )?;
+            if quick {
+                let tables = opened.storage_tables()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&tables)?);
+                } else {
+                    println!("{:<32} {:>14}", "table", "entries");
+                    for (name, entries) in &tables.tables {
+                        println!("{name:<32} {entries:>14}");
+                    }
+                    let mib = tables.file_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0);
+                    println!("file {mib:.1} MiB; layout {}", tables.layout);
+                }
+                return Ok(());
+            }
             let mut report = grafeno_server::http::storage_report(&opened, namespaces)?;
             report.usage = grafeno_server::storage_cli::closed(closed_length, report.usage);
             if json {

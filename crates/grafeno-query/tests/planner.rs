@@ -357,3 +357,32 @@ fn split_queries_return_what_one_server_does() {
         );
     }
 }
+
+#[test]
+fn a_bare_count_comes_from_the_counters() {
+    let db = skewed();
+    // The answer a walk gives, which a condition forces.
+    let walked = rows(
+        &db,
+        "MATCH (p:Person) WHERE p.age >= 0 OR p.age IS NULL RETURN count(p)",
+    );
+    assert_eq!(rows(&db, "MATCH (p:Person) RETURN count(p)"), walked);
+    assert_eq!(rows(&db, "MATCH (p:Person) RETURN count(*) AS n"), walked);
+    let every = rows(&db, "MATCH (n) WHERE n IS NOT NULL RETURN count(n)");
+    assert_eq!(rows(&db, "MATCH (n) RETURN count(n)"), every);
+    assert_eq!(rows(&db, "MATCH (n:Nobody) RETURN count(n)"), json!([[0]]));
+    // The column keeps its name, and PROFILE says where it came from.
+    let result = run(&db, "MATCH (p:Person) RETURN count(p) AS people");
+    assert_eq!(result.columns, ["people"]);
+    let profile = run(&db, "PROFILE MATCH (p:Person) RETURN count(p)").to_json();
+    assert!(
+        profile.to_string().contains("from the counter of :Person"),
+        "{profile}"
+    );
+    // Anything more than a bare count walks as before.
+    let profile = run(&db, "PROFILE MATCH (p:Person) RETURN count(DISTINCT p)").to_json();
+    assert!(
+        !profile.to_string().contains("from the counter"),
+        "{profile}"
+    );
+}

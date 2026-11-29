@@ -3,9 +3,14 @@
 //! file (pages allocated, the file's size, free pages a compaction could
 //! give back), and per namespace (its records and the bytes they hold).
 //!
-//! The table and file figures are redb's own and exact; a namespace's are
-//! counted from its records (exact for what is counted, without the keys
-//! and the pages they share with other namespaces).
+//! The table figures are redb's own and exact; the pages in use are the
+//! tables' pages (redb's own total walks every page a second time: on a
+//! 30 GiB file the two walks took over half an hour), so free space is at
+//! most a few pages more than redb would say; a namespace's are counted
+//! from its records (exact for what is counted, without the keys and the
+//! pages they share with other namespaces).
+//! [`Grafeno::storage_tables`] reads no page: entries per table and the
+//! file's size, at once on any file.
 
 use std::path::PathBuf;
 
@@ -52,6 +57,16 @@ pub struct StorageUsage {
     pub free_bytes: Option<u64>,
 }
 
+/// Entries per table and the file's size, read without walking any page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageTables {
+    pub layout: u64,
+    /// Every table and its entries, most entries first.
+    pub tables: Vec<(String, u64)>,
+    /// The file's size (`None` in memory).
+    pub file_bytes: Option<u64>,
+}
+
 /// One namespace, from its records.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct NamespaceUsage {
@@ -79,17 +94,31 @@ pub struct NamespaceUsage {
 }
 
 impl Grafeno {
-    /// What each table and the file take. It reads a snapshot, and asks
-    /// redb for the pages in use with a write transaction it does not
-    /// commit: it waits for a write in progress.
+    /// Entries per table and the file's size: no page is read, so it is
+    /// immediate on any file.
+    pub fn storage_tables(&self) -> Result<StorageTables> {
+        let read = self.raw().begin_read().map_err(storage)?;
+        let mut tables = Vec::new();
+        for handle in read.list_tables().map_err(storage)? {
+            let name = handle.name().to_owned();
+            let table = read.open_untyped_table(handle).map_err(storage)?;
+            tables.push((name, table.len().map_err(storage)?));
+        }
+        tables.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(StorageTables {
+            layout: self.layout()?,
+            tables,
+            file_bytes: self
+                .path()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len()),
+        })
+    }
+
+    /// What each table and the file take, from a snapshot: every page of
+    /// every table is read once (minutes on a file of tens of GiB; see
+    /// [`Grafeno::storage_tables`] for what needs no page).
     pub fn storage_usage(&self) -> Result<StorageUsage> {
-        let (allocated, page_size) = {
-            let tx = self.raw().begin_write().map_err(storage)?;
-            let stats = tx.stats().map_err(storage)?;
-            let out = (stats.allocated_pages(), stats.page_size() as u64);
-            tx.abort().map_err(storage)?;
-            out
-        };
         let read = self.raw().begin_read().map_err(storage)?;
         let mut tables = Vec::new();
         for handle in read.list_tables().map_err(storage)? {
@@ -117,7 +146,13 @@ impl Grafeno {
             .path()
             .and_then(|path| std::fs::metadata(path).ok())
             .map(|meta| meta.len());
-        let allocated_bytes = file_bytes.map(|_| allocated * page_size);
+        // The tables' pages (what they store, their bookkeeping and the
+        // space inside them); the table tree and redb's own tables add a
+        // few more, left out.
+        let pages = sum(|t| t.leaf_pages + t.branch_pages);
+        let page_bytes = sum(|t| t.stored_bytes + t.metadata_bytes + t.fragmented_bytes);
+        let page_size = page_bytes.checked_div(pages).unwrap_or(4096);
+        let allocated_bytes = file_bytes.map(|_| page_bytes);
         Ok(StorageUsage {
             layout: self.layout()?,
             page_size,

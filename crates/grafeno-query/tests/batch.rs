@@ -176,9 +176,12 @@ fn with_star_order_and_filters_after_folding() {
         json!([["blue", 4], ["red", 4]])
     );
     // PROFILE counts the rows the match folded.
-    let profile = run(&db, "PROFILE MATCH (p:Person) RETURN count(*)")
-        .profile
-        .unwrap();
+    let profile = run(
+        &db,
+        "PROFILE MATCH (p:Person) WHERE p.team IS NOT NULL OR p.team IS NULL RETURN count(*)",
+    )
+    .profile
+    .unwrap();
     assert_eq!(profile[0].rows, Some(10));
 }
 

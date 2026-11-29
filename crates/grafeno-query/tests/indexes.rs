@@ -301,8 +301,9 @@ fn limits_stop_runaway_queries() {
     let run_with =
         |query: &str, limits: Limits| execute_with(&db, NS, query, &Params::new(), &limits);
 
+    // A condition makes it walk: a bare count is read from the counters.
     let error = run_with(
-        "MATCH (p:Person) RETURN count(p)",
+        "MATCH (p:Person) WHERE p.age IS NOT NULL OR p.age IS NULL RETURN count(p)",
         Limits {
             max_reads: Some(100),
             ..Limits::none()

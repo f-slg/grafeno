@@ -695,7 +695,11 @@ impl Grafeno {
             .hyperedge_layout
             .store(layout >= HYPEREDGE_LAYOUT, Ordering::Relaxed);
         Ok(Self {
-            db: Arc::new(Gate::new(db)),
+            db: {
+                let gate = Arc::new(Gate::new(db));
+                let _ = shared.gate.set(Arc::downgrade(&gate));
+                gate
+            },
             eventual: AtomicBool::new(false),
             unflushed: AtomicBool::new(false),
             shared,
@@ -730,10 +734,16 @@ impl Grafeno {
     }
 
     pub fn begin_read(&self) -> Result<ReadTx> {
-        let (tx, generation) = self.shared.snapshot(|| self.db.begin_read());
+        Self::read_from(&self.db, &self.shared)
+    }
+
+    /// A read transaction of the database behind `db` and `shared` (what
+    /// a background reader holds instead of the `Grafeno`).
+    pub(crate) fn read_from(db: &Gate, shared: &Arc<Shared>) -> Result<ReadTx> {
+        let (tx, generation) = shared.snapshot(|| db.begin_read());
         let tx = tx.map_err(storage)?;
         Ok(ReadTx {
-            shared: self.shared.clone(),
+            shared: shared.clone(),
             generation,
             nodes: tx.open_table(NODES).map_err(storage)?,
             edges: tx.open_table(EDGES).map_err(storage)?,
@@ -1176,6 +1186,20 @@ fn recount(tx: &WriteTransaction) -> Result<()> {
 impl Drop for Grafeno {
     fn drop(&mut self) {
         let _ = self.flush();
+        // Background readers stop and let go of the file before it closes.
+        self.shared
+            .background_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        let threads = std::mem::take(
+            &mut *self
+                .shared
+                .background
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for thread in threads {
+            let _ = thread.join();
+        }
     }
 }
 

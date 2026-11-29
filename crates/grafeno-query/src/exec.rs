@@ -1427,6 +1427,36 @@ impl<'a> Runner<'a> {
     }
 
     fn run_query(&mut self, query: &Query) -> Result<(Vec<String>, Vec<Vec<Value>>), QueryError> {
+        // `MATCH (n:Label) RETURN count(n)` from the label's counter, not a
+        // walk (22.6 million nodes took minutes): only when reading, the
+        // whole namespace (not a share of a split query), not traced, and
+        // by a reader who sees every record (a view's hidden records are in
+        // the counters).
+        if self.tx.is_none()
+            && self.slice.is_none()
+            && self.trace.is_none()
+            && self.view.is_none()
+            && self.read.view().is_none()
+            && let Some((label, alias)) = counted_label(query)
+        {
+            let started = Instant::now();
+            let count = match &label {
+                Some(label) => self.info.label_counts.get(label).copied().unwrap_or(0),
+                None => self.info.nodes,
+            };
+            self.record(
+                "COUNT",
+                format!(
+                    "from the counter of {}",
+                    label
+                        .as_deref()
+                        .map_or("every node".to_owned(), |l| format!(":{l}"))
+                ),
+                1,
+                started,
+            );
+            return Ok((vec![alias], vec![vec![Value::Int(count as i64)]]));
+        }
         let mut flow = Flow {
             rows: vec![Row::new()],
             vars: Vec::new(),
@@ -3322,6 +3352,58 @@ fn candidates(
         Source::Label { label, .. } => scan(Some(label)),
         Source::Scan { .. } => scan(None),
     }
+}
+
+/// The label (`None`: every node) and the column of a query that is just
+/// `MATCH (n[:Label]) RETURN count(n)` or `count(*)`: one node pattern with
+/// at most one label and nothing else, no condition, time or modifier.
+fn counted_label(query: &Query) -> Option<(Option<String>, String)> {
+    let [
+        Clause::Match {
+            optional: false,
+            patterns,
+            valid_at: None,
+            known_at: None,
+            filter: None,
+        },
+        Clause::Return(projection),
+    ] = query.clauses.as_slice()
+    else {
+        return None;
+    };
+    let [pattern] = patterns.as_slice() else {
+        return None;
+    };
+    let node = &pattern.start;
+    if !pattern.steps.is_empty()
+        || pattern.path.is_some()
+        || pattern.shortest.is_some()
+        || !node.props.is_empty()
+        || node.labels.len() > 1
+        || projection.distinct
+        || projection.star
+        || !projection.order.is_empty()
+        || projection.skip.is_some()
+        || projection.limit.is_some()
+        || projection.filter.is_some()
+    {
+        return None;
+    }
+    let [item] = projection.items.as_slice() else {
+        return None;
+    };
+    let counts_node = match &item.expr {
+        Expr::CountStar => true,
+        Expr::Call {
+            name,
+            distinct: false,
+            args,
+        } if name == "count" => {
+            matches!(args.as_slice(), [Expr::Var(var)] if node.var.as_deref() == Some(var.as_str()))
+        }
+        _ => false,
+    };
+    counts_node.then(|| (node.labels.first().cloned(), item.alias.clone()))
 }
 
 pub(crate) fn uuid_from_text(text: &str) -> Option<NodeId> {

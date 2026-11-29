@@ -107,7 +107,10 @@ pub use migrations::{
     RunControl, StepKind,
 };
 pub use namespace::{DropStats, MAX_NAMESPACE_LENGTH, RESERVED, check_new_namespace};
-pub use planstats::{BUCKETS, COMMON_VALUES, EdgeLabelStats, IndexStats, PlannerStats};
+pub use planstats::{
+    BACKGROUND_RECORDS, BUCKETS, COMMON_VALUES, EdgeLabelStats, IndexStats, PlannerStats,
+    planner_stats_in_background,
+};
 pub use replication::{Bulk, ENTRY_FORMAT, Entry, FENCE, LogPosition, Op};
 pub use resolve::{Decision, FieldRule, FieldScore, Match, MatchRule, Probe, SCAN_LIMIT, score};
 pub use rights::{
@@ -118,7 +121,7 @@ pub use stats::{NamespaceInfo, NamespaceStats};
 pub use subscriptions::{ChangeValues, Delivery, EventTarget, Subscription};
 pub use text::{Language, tokenize, tokenize_in};
 pub use traverse::{Direction, EdgeFilter, Neighbor, Path, Subgraph};
-pub use usage::{NamespaceUsage, StorageUsage, TableUsage};
+pub use usage::{NamespaceUsage, StorageTables, StorageUsage, TableUsage};
 pub use vector::Similarity;
 pub use vindex::{BuildProgress, Building, EMBEDDING_KEY, VectorFilter, VectorSearch, VectorSpec};
 pub use vnumbers::LinkFormat;
