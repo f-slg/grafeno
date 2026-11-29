@@ -284,10 +284,48 @@ impl ReadTx {
 pub struct ImportOptions {
     /// Records per transaction. `None` (the default): one transaction, all
     /// of the import or nothing. With chunks, an error leaves the chunks
-    /// before it in place, and each chunk commits with eventual durability
-    /// (one flush at the end): much faster and lighter on memory for large
-    /// loads.
+    /// before it in place, and chunks commit with eventual durability, made
+    /// durable every [`DURABLE_RECORDS`] records or [`DURABLE_EVERY`]: much
+    /// faster and lighter on memory for large loads, and a process killed
+    /// midway keeps what was made durable (importing again replaces the
+    /// records it has, by id).
     pub chunk: Option<usize>,
+}
+
+/// A bulk import makes its chunks durable at least every this many records
+/// (one killed after 22 million records, durable only at the end, left an
+/// empty file)…
+pub const DURABLE_RECORDS: usize = 1_000_000;
+/// …and at least this often.
+pub const DURABLE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Counts records towards the next durable commit of a bulk import.
+#[derive(Clone)]
+struct DurableClock {
+    records: usize,
+    since: std::time::Instant,
+}
+
+impl Default for DurableClock {
+    fn default() -> Self {
+        Self {
+            records: 0,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl DurableClock {
+    /// Whether, with `records` more committed, it is time for a durable
+    /// commit (and then starts counting again).
+    fn due(&mut self, records: usize) -> bool {
+        self.records += records;
+        if self.records >= DURABLE_RECORDS || self.since.elapsed() >= DURABLE_EVERY {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
 }
 
 impl ImportOptions {
@@ -331,6 +369,7 @@ impl Grafeno {
                 defer_indexes: true,
                 ..Import::default()
             };
+            let mut clock = DurableClock::default();
             let mut tx = self.begin_write()?;
             import.begin_chunk(&mut tx);
             let mut pending = 0;
@@ -345,6 +384,9 @@ impl Grafeno {
                     import.index_texts(&mut tx)?;
                     import.end_chunk(&mut tx);
                     tx.commit()?;
+                    if clock.due(pending) {
+                        self.flush()?;
+                    }
                     tx = self.begin_write()?;
                     import.begin_chunk(&mut tx);
                     pending = 0;
@@ -352,6 +394,11 @@ impl Grafeno {
             }
             import.index_texts(&mut tx)?;
             import.end_chunk(&mut tx);
+            tx.commit()?;
+            // The records are durable before the indexes held back are
+            // built: a build that fails or is stopped leaves them in place.
+            self.flush()?;
+            let mut tx = self.begin_write()?;
             import.build_indexes(&mut tx)?;
             tx.commit()?;
             import.finish()
@@ -377,6 +424,7 @@ impl crate::Writer {
         }));
         let mut lines = input.lines();
         let mut number = 0usize;
+        let mut clock = DurableClock::default();
         loop {
             let mut part: Vec<(usize, String)> = Vec::with_capacity(chunk.clamp(1, 100_000));
             for line in lines.by_ref() {
@@ -413,7 +461,12 @@ impl crate::Writer {
             if last {
                 break;
             }
+            if clock.due(chunk.max(1)) {
+                self.flush()?;
+            }
         }
+        // The records are durable before the indexes held back are built.
+        self.flush()?;
         // The indexes held back, filled in one pass after the records.
         let shared = state.clone();
         self.write_bulk(move |tx| {

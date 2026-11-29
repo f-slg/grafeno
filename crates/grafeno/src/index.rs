@@ -1362,6 +1362,24 @@ impl WriteTx {
                 .map_err(storage)?;
             return self.embedding_count(ns, &def);
         }
+        // Over many records, a value index is filled as the records are
+        // read, in sorted runs: a build of three indexes over 22.6 million
+        // people read every record with every property first and took more
+        // than 15 GiB.
+        if def.vector.is_none()
+            && def.fulltext.is_none()
+            && !def.hyperedges
+            && self.covered_records(ns, &def)?
+                > STREAM_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let count = self.fill_streamed(ns, &def)?;
+            self.tx
+                .open_table(INDEXES)
+                .map_err(storage)?
+                .insert((ns, def.name.as_str()), encode(&def)?.as_slice())
+                .map_err(storage)?;
+            return Ok(count);
+        }
         let records = self.records_of(ns, &def)?;
         if def.vector.is_some() {
             let count = self.fill_vector_index(ns, &def, records.as_slice())?;
@@ -1829,6 +1847,85 @@ impl WriteTx {
         })
     }
 
+    /// How many records the labels of `def` hold (from the counters).
+    fn covered_records(&self, ns: &str, def: &IndexDef) -> Result<u64> {
+        let counts = if def.edges {
+            crate::store::EDGE_LABEL_COUNTS
+        } else {
+            crate::store::LABEL_COUNTS
+        };
+        let table = self.tx.open_table(counts).map_err(storage)?;
+        let mut total = 0;
+        for label in def.labels() {
+            if let Some(count) = table.get((ns, label)).map_err(storage)? {
+                total += count.value();
+            }
+        }
+        Ok(total)
+    }
+
+    /// Fills value index `def` (not full-text, vector or on hyperedges)
+    /// from the node or edge records of `ns`, read in key order, writing
+    /// its entries in sorted runs of at most `STREAM_RUN`: memory for one
+    /// run, not for every record. Returns the entries written.
+    fn fill_streamed(&mut self, ns: &str, def: &IndexDef) -> Result<u64> {
+        let what = format!("{}s", def.kind().name());
+        let records = self
+            .tx
+            .open_table(if def.edges { EDGES } else { NODES })
+            .map_err(storage)?;
+        let mut entries = self.tx.open_table(INDEX_ENTRIES).map_err(storage)?;
+        let mut run: Vec<(Vec<u8>, u128, bool)> = Vec::new();
+        let run_size = STREAM_RUN.load(std::sync::atomic::Ordering::Relaxed);
+        let mut written = 0;
+        for item in records.range((ns, 0u128)..).map_err(storage)? {
+            let (key, value) = item.map_err(storage)?;
+            if key.value().0 != ns {
+                break;
+            }
+            let id = key.value().1;
+            let (labels, props, live) = if def.edges {
+                let edge: Edge = decode(value.value())?;
+                let live = !edge.is_retracted();
+                (vec![edge.label], edge.props, live)
+            } else {
+                let node: Node = decode(value.value())?;
+                (node.labels, node.props, true)
+            };
+            if !def.covers(&labels) {
+                continue;
+            }
+            if def.required
+                && live
+                && let Some(missing) = missing_key(def, &props)
+            {
+                return Err(Error::Invalid(format!(
+                    "cannot make ({}) a key of {}: {} {} has no {missing} the index can hold",
+                    def.keys().join(", "),
+                    def.describe(),
+                    &what[..what.len() - 1],
+                    record_name(def, id),
+                )));
+            }
+            if def.fuzzy {
+                if let Some(value) = props.get(&def.key) {
+                    run.extend(
+                        grams_of(value)
+                            .iter()
+                            .map(|gram| (gram_bytes(gram), id, live)),
+                    );
+                }
+            } else if let Some(bytes) = entry_bytes(def, &props) {
+                run.push((bytes, id, live));
+            }
+            if run.len() >= run_size {
+                written += write_run(&records, &mut entries, ns, def, &mut run, &what)?;
+            }
+        }
+        written += write_run(&records, &mut entries, ns, def, &mut run, &what)?;
+        Ok(written)
+    }
+
     /// The records an index covers (read once per kind and labels while
     /// builds share them).
     pub(crate) fn records_of(&mut self, ns: &str, def: &IndexDef) -> Result<Arc<Records>> {
@@ -1902,6 +1999,90 @@ impl WriteTx {
 
 /// Records an index build reads: id, properties, whether current.
 pub(crate) type Records = Vec<(u128, Props, bool)>;
+
+/// Above this many records an index build streams (see
+/// `WriteTx::fill_streamed`); below, it reads them all and shares them
+/// with the other builds of a bulk load.
+static STREAM_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
+/// Entries a streamed build sorts and writes at a time (about 300 MiB).
+static STREAM_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4_000_000);
+
+/// For tests: index builds over more than `records` records stream, in runs
+/// of `run` entries (process-wide).
+#[doc(hidden)]
+pub fn stream_index_builds(records: u64, run: usize) {
+    STREAM_RECORDS.store(records, std::sync::atomic::Ordering::Relaxed);
+    STREAM_RUN.store(run.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Writes a sorted run of a streamed build: for a unique index, each live
+/// entry is first checked against the same values in the run and in the
+/// runs written before (reading both records only then). Empties `run`.
+fn write_run(
+    records: &impl ReadableTable<crate::store::RecordKey, &'static [u8]>,
+    entries: &mut redb::Table<IndexKey, ()>,
+    ns: &str,
+    def: &IndexDef,
+    run: &mut Vec<(Vec<u8>, u128, bool)>,
+    what: &str,
+) -> Result<u64> {
+    run.sort_unstable();
+    if def.unique {
+        let props_of = |id: u128| -> Result<Option<(Props, bool)>> {
+            Ok(match records.get((ns, id)).map_err(storage)? {
+                Some(value) if def.edges => {
+                    let edge: Edge = decode(value.value())?;
+                    let live = !edge.is_retracted();
+                    Some((edge.props, live))
+                }
+                Some(value) => Some((decode::<Node>(value.value())?.props, true)),
+                None => None,
+            })
+        };
+        let clash = |a: u128, b: u128| -> Result<()> {
+            if let (Some((first, true)), Some((second, true))) = (props_of(a)?, props_of(b)?)
+                && same_values(def, &first, &second)
+            {
+                return Err(Error::Invalid(format!(
+                    "cannot make {} unique: {what} {} and {} both have {}",
+                    def.describe(),
+                    record_name(def, a),
+                    record_name(def, b),
+                    values_of(def, &second)
+                )));
+            }
+            Ok(())
+        };
+        for (at, (bytes, id, live)) in run.iter().enumerate() {
+            if !*live {
+                continue;
+            }
+            // Sorted: the same bytes earlier in the run are just before.
+            for (other_bytes, other, other_live) in run[..at].iter().rev() {
+                if other_bytes != bytes {
+                    break;
+                }
+                if *other_live {
+                    clash(*other, *id)?;
+                }
+            }
+            let low = (ns, def.name.as_str(), bytes.as_slice(), 0u128);
+            let high = (ns, def.name.as_str(), bytes.as_slice(), u128::MAX);
+            for item in entries.range(low..=high).map_err(storage)? {
+                let (key, _) = item.map_err(storage)?;
+                clash(key.value().3, *id)?;
+            }
+        }
+    }
+    for (bytes, id, _) in run.iter() {
+        entries
+            .insert((ns, def.name.as_str(), bytes.as_slice(), *id), ())
+            .map_err(storage)?;
+    }
+    let written = run.len() as u64;
+    run.clear();
+    Ok(written)
+}
 
 /// Records read for index builds, by namespace, kind and sorted labels.
 pub(crate) type BuildRecords = HashMap<(String, String, Vec<String>), Arc<Records>>;

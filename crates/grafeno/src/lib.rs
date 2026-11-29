@@ -89,7 +89,9 @@ pub use fulltext::{
 };
 pub use grafeno_core::*;
 pub use hyperedge::{DEFAULT_MAX_PARTICIPANTS, HyperEdgeFilter, OnHyperEdges, ParticipantMatch};
-pub use index::{FuzzyHit, IndexDef, IndexInfo, IndexRange, Physical, RecordKind};
+pub use index::{
+    FuzzyHit, IndexDef, IndexInfo, IndexRange, Physical, RecordKind, stream_index_builds,
+};
 pub use indexing::{
     DeferredIndexes, IndexKind, IndexOrigin, IndexingMode, IndexingPolicy, LabelRule,
     MAX_AUTO_PER_LABEL, MAX_EXACT_CHARS,

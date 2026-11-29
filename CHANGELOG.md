@@ -13,6 +13,24 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+- **Fixed**: a bulk import (`grafeno import --bulk`, `POST
+  /v1/import?bulk=true`) made its chunks durable only at the end, so a
+  process killed midway left the file as it was before: a load of 22.6
+  million people killed after 33 minutes left an empty file. Chunks are
+  now made durable every million records or minute, and the records are
+  durable before the indexes held back are built; one killed after 4
+  minutes kept 2.58 million records. Importing again replaces the records
+  it has, by id.
+- **Fixed**: building an index over many records read every record with
+  every property into memory first, then every entry: the indexes held
+  back by that load took more than 15 GiB and the process was killed.
+  Over a million records, a value index (also unique, composite, fuzzy,
+  on edges) is now filled as the records are read, in sorted runs of 4
+  million entries; a unique one checks each run against the runs before.
+  Full-text and vector index builds still read their records first.
+
 ## 0.6.1 (2026-11-28)
 
 A fix for rebuilding indexes. Nothing changes in the file layout or the
