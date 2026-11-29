@@ -1347,6 +1347,88 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// The nodes a bare count finds, from the entries of the index its
+    /// start reads, without reading a record: only when that index is on
+    /// exactly the pattern's label and every condition and property of the
+    /// pattern is one the index answers (anything else needs the records).
+    /// Returns the index's name and the count.
+    fn count_from_index(&self, bare: &BareCount<'_>) -> Result<Option<(String, u64)>, QueryError> {
+        let node = &bare.pattern.start;
+        let [label] = node.labels.as_slice() else {
+            return Ok(None);
+        };
+        let conditions: Vec<&Expr> = bare.filter.map(conjuncts).unwrap_or_default();
+        let params = self.params;
+        let value_of = |expr: &Expr| constant(expr, Some(params));
+        let (_, source, _) =
+            plan_anchor(bare.pattern, &|_| false, &conditions, &self.info, &value_of);
+        let Source::Index {
+            name,
+            prefix,
+            seek,
+            edges: None,
+            ..
+        } = &source
+        else {
+            return Ok(None);
+        };
+        let Some(def) = self.info.indexes.iter().find(|def| &def.name == name) else {
+            return Ok(None);
+        };
+        if def.labels() != [label.as_str()] {
+            return Ok(None);
+        }
+        // The value of every condition the index reads, by identity.
+        let mut used: Vec<&Expr> = prefix.iter().map(|(_, expr)| *expr).collect();
+        match seek {
+            crate::plan::Seek::Equal(expr)
+            | crate::plan::Seek::In(expr)
+            | crate::plan::Seek::Prefix(expr) => used.push(expr),
+            crate::plan::Seek::Range { lower, upper } => {
+                used.extend(lower.iter().chain(upper.iter()).map(|(expr, _)| *expr));
+            }
+        }
+        let read = |expr: &Expr| used.iter().any(|value| std::ptr::eq(*value, expr));
+        let keys = def.keys();
+        let props_read = node.props.iter().all(|(key, expr)| {
+            matches!(key, Key::Prop(name) if keys.contains(&name.as_str())) && read(expr)
+        });
+        let conditions_read = conditions.iter().all(|condition| {
+            matches!(condition, Expr::Binary(_, left, right) if read(left) || read(right))
+        });
+        if !props_read || !conditions_read || used.len() != node.props.len() + conditions.len() {
+            return Ok(None);
+        }
+        let edges = self.time.clone();
+        let ctx = self.ctx(&edges);
+        let row = Row::new();
+        let Some(mut ids) = index_candidates(&ctx, &source, &row)? else {
+            return Ok(None);
+        };
+        // An index read takes a range with both ends included (a walk
+        // checks the condition on each record); an end left out is taken
+        // away here: the nodes that hold exactly that value.
+        if let crate::plan::Seek::Range { lower, upper } = seek {
+            let mut excluded = HashSet::new();
+            for (expr, _) in [lower, upper]
+                .into_iter()
+                .flatten()
+                .filter(|(_, inclusive)| !inclusive)
+            {
+                let mut equal = source.clone();
+                if let Source::Index { seek, .. } = &mut equal {
+                    *seek = crate::plan::Seek::Equal(expr);
+                }
+                match index_candidates(&ctx, &equal, &row)? {
+                    Some(found) => excluded.extend(found),
+                    None => return Ok(None),
+                }
+            }
+            ids.retain(|id| !excluded.contains(id));
+        }
+        Ok(Some((name.clone(), ids.len() as u64)))
+    }
+
     fn run(mut self, statement: &Statement) -> Result<QueryResult, QueryError> {
         if let Some(max) = self.budget.max_cost() {
             let params = self.params;
@@ -1437,25 +1519,26 @@ impl<'a> Runner<'a> {
             && self.trace.is_none()
             && self.view.is_none()
             && self.read.view().is_none()
-            && let Some((label, alias)) = counted_label(query)
+            && let Some(bare) = bare_count(query)
         {
             let started = Instant::now();
-            let count = match &label {
-                Some(label) => self.info.label_counts.get(label).copied().unwrap_or(0),
-                None => self.info.nodes,
+            let node = &bare.pattern.start;
+            let counted = if node.props.is_empty() && bare.filter.is_none() {
+                let label = node.labels.first();
+                let count = match label {
+                    Some(label) => self.info.label_counts.get(label).copied().unwrap_or(0),
+                    None => self.info.nodes,
+                };
+                let what = label.map_or("every node".to_owned(), |l| format!(":{l}"));
+                Some((format!("from the counter of {what}"), count))
+            } else {
+                self.count_from_index(&bare)?
+                    .map(|(name, count)| (format!("from the entries of index {name}"), count))
             };
-            self.record(
-                "COUNT",
-                format!(
-                    "from the counter of {}",
-                    label
-                        .as_deref()
-                        .map_or("every node".to_owned(), |l| format!(":{l}"))
-                ),
-                1,
-                started,
-            );
-            return Ok((vec![alias], vec![vec![Value::Int(count as i64)]]));
+            if let Some((details, count)) = counted {
+                self.record("COUNT", details, 1, started);
+                return Ok((vec![bare.alias], vec![vec![Value::Int(count as i64)]]));
+            }
         }
         let mut flow = Flow {
             rows: vec![Row::new()],
@@ -3354,17 +3437,23 @@ fn candidates(
     }
 }
 
-/// The label (`None`: every node) and the column of a query that is just
-/// `MATCH (n[:Label]) RETURN count(n)` or `count(*)`: one node pattern with
-/// at most one label and nothing else, no condition, time or modifier.
-fn counted_label(query: &Query) -> Option<(Option<String>, String)> {
+/// A query that only counts the nodes of one pattern: `MATCH (n[:Label]
+/// {…}) [WHERE …] RETURN count(n)` or `count(*)`, one node with at most one
+/// label, no time and no modifier.
+struct BareCount<'q> {
+    pattern: &'q Pattern,
+    filter: Option<&'q Expr>,
+    alias: String,
+}
+
+fn bare_count(query: &Query) -> Option<BareCount<'_>> {
     let [
         Clause::Match {
             optional: false,
             patterns,
             valid_at: None,
             known_at: None,
-            filter: None,
+            filter,
         },
         Clause::Return(projection),
     ] = query.clauses.as_slice()
@@ -3378,7 +3467,6 @@ fn counted_label(query: &Query) -> Option<(Option<String>, String)> {
     if !pattern.steps.is_empty()
         || pattern.path.is_some()
         || pattern.shortest.is_some()
-        || !node.props.is_empty()
         || node.labels.len() > 1
         || projection.distinct
         || projection.star
@@ -3403,7 +3491,11 @@ fn counted_label(query: &Query) -> Option<(Option<String>, String)> {
         }
         _ => false,
     };
-    counts_node.then(|| (node.labels.first().cloned(), item.alias.clone()))
+    counts_node.then(|| BareCount {
+        pattern,
+        filter: filter.as_ref(),
+        alias: item.alias.clone(),
+    })
 }
 
 pub(crate) fn uuid_from_text(text: &str) -> Option<NodeId> {

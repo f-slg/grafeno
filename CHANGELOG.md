@@ -13,6 +13,19 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+- **Changed**: a count an index answers reads no record: `MATCH
+  (n:Label) WHERE … RETURN count(n)` (or `{key: value}` in the pattern,
+  or `count(*)`) is counted from the entries of the index its start reads
+  when that index is on exactly that label and every condition is one
+  the index reads (`=`, `IN`, `STARTS WITH`, a range; on a composite
+  index, its first properties too). A bound left out of a range takes
+  away the nodes with exactly that value. On 2 million nodes, counts
+  that walked the records took 4 to 10 times longer (`age = 42`: 54 →
+  5 ms; a range of 222,000 nodes: 367 → 100 ms). Any other condition,
+  label or view reads the records as before.
+
 ## 0.6.2 (2026-11-29)
 
 Large bulk loads and large namespaces: imports that survive being

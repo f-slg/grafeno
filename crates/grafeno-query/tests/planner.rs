@@ -386,3 +386,71 @@ fn a_bare_count_comes_from_the_counters() {
         "{profile}"
     );
 }
+
+#[test]
+fn a_count_an_index_answers_reads_no_record() {
+    let db = skewed();
+    run(&db, "CREATE INDEX FOR (p:Person) ON (p.city, p.uid)");
+    let mut params = Params::new();
+    params.insert("lo".to_owned(), Value::Int(10));
+    params.insert("c".to_owned(), Value::Str("big".into()));
+    // Each query with the count the index gives, then with a condition no
+    // index reads added: the records are walked and must agree.
+    let indexed = [
+        "MATCH (p:Person {status: 'blocked'}) RETURN count(p)",
+        "MATCH (p:Person) WHERE p.status = 'active' RETURN count(p)",
+        "MATCH (p:Person) WHERE p.age >= 10 AND p.age < 20 RETURN count(p)",
+        "MATCH (p:Person) WHERE 30 >= p.age RETURN count(*)",
+        "MATCH (p:Person) WHERE p.age > $lo RETURN count(p)",
+        "MATCH (p:Person) WHERE p.city STARTS WITH 'city1' RETURN count(p)",
+        "MATCH (p:Person) WHERE p.status IN ['blocked', 'gone', 'blocked'] RETURN count(p)",
+        "MATCH (p:Person) WHERE p.city = 'city3' AND p.uid >= 1000 AND p.uid < 4000 RETURN count(p)",
+        "MATCH (p:Person) WHERE p.status = 'nobody' RETURN count(p)",
+    ];
+    for query in indexed {
+        let counted = execute(&db, NS, query, &params).unwrap();
+        let walked_query = if query.contains("WHERE") {
+            query
+                .replacen("WHERE ", "WHERE p IS NOT NULL AND (", 1)
+                .replacen(" RETURN", ") RETURN", 1)
+        } else {
+            query.replace(" RETURN", " WHERE p IS NOT NULL RETURN")
+        };
+        let walked = execute(&db, NS, &walked_query, &params).unwrap();
+        assert_eq!(counted.rows, walked.rows, "{query}\nagainst {walked_query}");
+        let profile = execute(&db, NS, &format!("PROFILE {query}"), &params)
+            .unwrap()
+            .to_json()
+            .to_string();
+        assert!(
+            profile.contains("from the entries of index"),
+            "{query}: {profile}"
+        );
+    }
+    // A condition the index does not read, a property without an index, a
+    // second bound on the same property: the records are read.
+    for query in [
+        "MATCH (p:Person) WHERE p.status = 'active' AND p.name STARTS WITH 'person 1' RETURN count(p)",
+        "MATCH (p:Person) WHERE p.name = 'person 7' RETURN count(p)",
+        "MATCH (p:Person) WHERE p.age > 5 AND p.age > 50 RETURN count(p)",
+        "MATCH (p:Person) WHERE p.status = 'active' OR p.age = 3 RETURN count(p)",
+        "MATCH (p:Person) WHERE p.city = 'big' AND p.age = 4 RETURN count(p)",
+    ] {
+        let profile = execute(&db, NS, &format!("PROFILE {query}"), &params)
+            .unwrap()
+            .to_json()
+            .to_string();
+        assert!(
+            !profile.contains("from the entries of index"),
+            "{query}: {profile}"
+        );
+    }
+    // Two bounds on one property: walked, and the same as the tighter one.
+    assert_eq!(
+        rows(
+            &db,
+            "MATCH (p:Person) WHERE p.age > 5 AND p.age > 50 RETURN count(p)"
+        ),
+        rows(&db, "MATCH (p:Person) WHERE p.age > 50 RETURN count(p)")
+    );
+}
