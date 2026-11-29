@@ -3500,6 +3500,65 @@ struct ImportParams {
     finish: bool,
 }
 
+/// A request body read from a blocking thread as it arrives: a task sends
+/// its frames through a bounded channel (the load setting the pace), and a
+/// body over `limit` bytes ends with an error.
+struct BodyReader {
+    frames: tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>,
+    current: axum::body::Bytes,
+}
+
+impl BodyReader {
+    fn new(request: Request, limit: usize) -> Self {
+        let (send, frames) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut body = request.into_body().into_data_stream();
+            let mut total = 0usize;
+            while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
+                let item = match chunk {
+                    Ok(data) => {
+                        total += data.len();
+                        if total > limit {
+                            Err(std::io::Error::other(format!(
+                                "the export is over {} MiB",
+                                limit >> 20
+                            )))
+                        } else {
+                            Ok(data)
+                        }
+                    }
+                    Err(error) => Err(std::io::Error::other(format!(
+                        "cannot read the export: {error}"
+                    ))),
+                };
+                let failed = item.is_err();
+                if send.send(item).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            frames,
+            current: axum::body::Bytes::new(),
+        }
+    }
+}
+
+impl std::io::Read for BodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.current.is_empty() {
+            match self.frames.blocking_recv() {
+                Some(Ok(data)) => self.current = data,
+                Some(Err(error)) => return Err(error),
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.current.len());
+        buf[..n].copy_from_slice(&self.current.split_to(n));
+        Ok(n)
+    }
+}
+
 /// Whether a CSV or GraphML import finishes its load (the default).
 #[derive(Deserialize)]
 struct FinishParams {
@@ -3578,9 +3637,9 @@ async fn import(
     Params(params): Params<ImportParams>,
     request: Request,
 ) -> ApiResult<Json<Loaded<grafeno::DumpStats>>> {
-    let body = axum::body::to_bytes(request.into_body(), IMPORT_LIMIT)
-        .await
-        .map_err(|error| ApiError::bad_request(format!("cannot read the export: {error}")))?;
+    // Read as it arrives, so the first chunks are written (and can be
+    // read) while the rest is still coming.
+    let body = std::io::BufReader::with_capacity(1 << 20, BodyReader::new(request, IMPORT_LIMIT));
     // Through the bulk lane, so agents keep writing during a load: in
     // chunks with `bulk`, else in one transaction (all of it or nothing).
     let chunk = if params.bulk {
@@ -3592,11 +3651,9 @@ async fn import(
     let finish = params.finish;
     let (stats, loaded) = tokio::task::spawn_blocking(move || {
         if finish {
-            writer.import_in_background(body.as_ref(), chunk)
+            writer.import_in_background(body, chunk)
         } else {
-            writer
-                .import(body.as_ref(), chunk)
-                .map(|stats| (stats, Vec::new()))
+            writer.import(body, chunk).map(|stats| (stats, Vec::new()))
         }
     })
     .await

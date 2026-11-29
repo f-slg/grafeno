@@ -538,7 +538,9 @@ impl crate::Writer {
 
     /// [`Grafeno::finish_load`] through this writer: dictionaries trained
     /// and values rewritten in its bulk lane, between other writes, then the
-    /// file compacted online (each pass holds the database a moment).
+    /// file compacted online in short passes (each holds the database a
+    /// moment; packing partly filled pages too took one pass of 38 s on a
+    /// file of 1.4 GiB, which held every request that long).
     pub fn finish_load(&self, namespaces: &[String]) -> Result<LoadFinish> {
         let db = self.database();
         let mut out = LoadFinish::default();
@@ -557,10 +559,7 @@ impl crate::Writer {
             }
         }
         if db.path.is_some() {
-            out.compaction = Some(db.compact_online(&crate::CompactOptions {
-                maximum: true,
-                ..crate::CompactOptions::default()
-            })?);
+            out.compaction = Some(db.compact_online(&crate::CompactOptions::default())?);
         }
         Ok(out)
     }

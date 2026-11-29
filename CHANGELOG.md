@@ -34,6 +34,10 @@ kept first.
   `finishing`. Value indexes of nodes (also fuzzy) build so; unique,
   full-text and vector ones as before. `Writer::import_in_background`
   in Rust; a lookup by name in an index still being built is refused.
+  The export is read as it arrives, so the first chunks can be read
+  while the rest is still coming, and the finish compacts in short
+  passes (packing partly filled pages held every request for one long
+  pass).
 - **Changed**: planner statistics are built in the background over
   100,000 nodes and edges (it was a million): a first query on a
   namespace of a million records waited about a second for them.
