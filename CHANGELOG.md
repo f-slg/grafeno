@@ -18,7 +18,7 @@ kept first.
 - **Fixed**: a bulk import (`grafeno import --bulk`, `POST
   /v1/import?bulk=true`) made its chunks durable only at the end, so a
   process killed midway left the file as it was before: a load of 22.6
-  million people killed after 33 minutes left an empty file. Chunks are
+  million records killed after 33 minutes left an empty file. Chunks are
   now made durable every million records or minute, and the records are
   durable before the indexes held back are built; one killed after 4
   minutes kept 2.58 million records. Importing again replaces the records

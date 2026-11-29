@@ -1364,7 +1364,7 @@ impl WriteTx {
         }
         // Over many records, a value index is filled as the records are
         // read, in sorted runs: a build of three indexes over 22.6 million
-        // people read every record with every property first and took more
+        // records read every record with every property first and took more
         // than 15 GiB.
         if def.vector.is_none()
             && def.fulltext.is_none()
