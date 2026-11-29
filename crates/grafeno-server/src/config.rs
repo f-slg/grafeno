@@ -420,8 +420,9 @@ pub struct StorageConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintenanceConfig {
-    /// `off` or `window`. Without a `[maintenance]` section the server
-    /// compacts every night (see [`MaintenanceConfig::effective`]).
+    /// `off` or `window`; `window` when a window is given without it.
+    /// Without a `[maintenance]` section the server compacts every night
+    /// (see [`MaintenanceConfig::effective`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact: Option<CompactMode>,
     /// `HH:MM-HH:MM`, in UTC (it may run past midnight: `23:00-02:00`).
@@ -478,15 +479,23 @@ impl MaintenanceConfig {
         }
     }
 
-    /// The window as minutes of the day, start and end, when it is on.
+    /// The window as minutes of the day, start and end, when it is on. A
+    /// window given is checked even when compaction is off; given without
+    /// `compact`, it turns compaction on.
     pub fn window(&self) -> Result<Option<(u32, u32)>, String> {
-        if self.compact.unwrap_or_default() != CompactMode::Window {
-            return Ok(None);
-        }
-        let text = self
-            .window
-            .as_deref()
-            .ok_or("[maintenance] compact = \"window\" needs a window (\"03:00-05:00\")")?;
+        let mode = self.compact.unwrap_or(if self.window.is_some() {
+            CompactMode::Window
+        } else {
+            CompactMode::Off
+        });
+        let Some(text) = self.window.as_deref() else {
+            return match mode {
+                CompactMode::Window => Err(
+                    "[maintenance] compact = \"window\" needs a window (\"03:00-05:00\")".into(),
+                ),
+                CompactMode::Off => Ok(None),
+            };
+        };
         let minutes = |part: &str| -> Option<u32> {
             let (h, m) = part.trim().split_once(':')?;
             let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
@@ -499,7 +508,7 @@ impl MaintenanceConfig {
         if start == end {
             return Err("[maintenance] window starts where it ends".into());
         }
-        Ok(Some((start, end)))
+        Ok((mode == CompactMode::Window).then_some((start, end)))
     }
 }
 

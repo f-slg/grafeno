@@ -150,6 +150,32 @@ async fn owners_change_the_settings_with_gq() {
         text.contains("# Kept as it is.") && !text.contains("[maintenance]"),
         "{text}"
     );
+    // A window alone keeps compaction on, and is checked.
+    let (status, _) = query(
+        &app,
+        OWNER,
+        "ALTER SERVER SET maintenance.window = '99:00-03:00'",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = query(
+        &app,
+        OWNER,
+        "ALTER SERVER SET maintenance.window = '04:00-06:00'",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.maintenance().window(), Ok(Some((240, 360))));
+    let (_, _) = query(&app, OWNER, "ALTER SERVER SET maintenance.compact = 'off'").await;
+    assert_eq!(state.maintenance().window(), Ok(None));
+    let (status, _) = query(
+        &app,
+        OWNER,
+        "ALTER SERVER SET maintenance.window = '24:00-01:00'",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    query(&app, OWNER, "ALTER SERVER RESET maintenance").await;
 
     // Only owners.
     let request = Request::builder()
@@ -158,7 +184,8 @@ async fn owners_change_the_settings_with_gq() {
         .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({ "name": "writer", "grants": [{"namespace": "default", "role": "admin"}] }).to_string(),
+            json!({ "name": "writer", "grants": [{"namespace": "default", "role": "admin"}] })
+                .to_string(),
         ))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();

@@ -20,7 +20,9 @@ kept first.
   `ALTER SERVER SET key = value` and `ALTER SERVER RESET key`. The file
   keeps its comments, a value the server would not take is refused, and
   secrets are never shown. A running server takes its maintenance at
-  once; other settings when it restarts.
+  once; other settings when it restarts. A `[maintenance]` window given
+  without `compact` turns compaction on, and a window is checked even
+  when compaction is off.
 - **Changed**: a server without a `[maintenance]` section compacts its
   file every night between 03:00 and 05:00 UTC, packing partly filled
   pages too, when at least 256 MiB and a quarter of the file would come
