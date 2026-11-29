@@ -1363,9 +1363,8 @@ impl WriteTx {
             return self.embedding_count(ns, &def);
         }
         // Over many records, a value index is filled as the records are
-        // read, in sorted runs: a build of three indexes over 22.6 million
-        // records read every record with every property first and took more
-        // than 15 GiB.
+        // read, in sorted runs, instead of reading every record with every
+        // property first: memory for one run, whatever the label holds.
         if def.vector.is_none()
             && def.fulltext.is_none()
             && !def.hyperedges

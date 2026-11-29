@@ -1428,7 +1428,7 @@ impl<'a> Runner<'a> {
 
     fn run_query(&mut self, query: &Query) -> Result<(Vec<String>, Vec<Vec<Value>>), QueryError> {
         // `MATCH (n:Label) RETURN count(n)` from the label's counter, not a
-        // walk (22.6 million nodes took minutes): only when reading, the
+        // walk over every node: only when reading, the
         // whole namespace (not a share of a split query), not traced, and
         // by a reader who sees every record (a view's hidden records are in
         // the counters).

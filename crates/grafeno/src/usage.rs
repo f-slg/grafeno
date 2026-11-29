@@ -5,7 +5,7 @@
 //!
 //! The table figures are redb's own and exact; the pages in use are the
 //! tables' pages (redb's own total walks every page a second time: on a
-//! 30 GiB file the two walks took over half an hour), so free space is at
+//! large file each walk is long), so free space is at
 //! most a few pages more than redb would say; a namespace's are counted
 //! from its records (exact for what is counted, without the keys and the
 //! pages they share with other namespaces).

@@ -572,7 +572,7 @@ pub(crate) struct Shared {
     /// Set when the database closes: background work stops at its next
     /// check, and closing waits for it, so the file is always closed
     /// cleanly (a process that left while a thread held it made the next
-    /// opening repair the whole file: half an hour on 30 GiB).
+    /// opening repair the whole file, long on a large one).
     pub(crate) background_stop: std::sync::atomic::AtomicBool,
     pub(crate) background: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Whether commits append to the replication log.

@@ -293,8 +293,7 @@ pub struct ImportOptions {
 }
 
 /// A bulk import makes its chunks durable at least every this many records
-/// (one killed after 22 million records, durable only at the end, left an
-/// empty file)…
+/// (durable only at the end, one stopped midway kept nothing)…
 pub const DURABLE_RECORDS: usize = 1_000_000;
 /// …and at least this often.
 pub const DURABLE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);

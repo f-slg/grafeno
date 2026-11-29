@@ -8,9 +8,8 @@
 //! [`ReadTx::analyze`]. While one reader rebuilds them, the others plan
 //! with the previous ones. Over [`BACKGROUND_RECORDS`] records they are
 //! built on a thread of their own and the reader that asked plans without
-//! them: building them reads every index entry once, which over 22.6
-//! million records took minutes, and a first query should not wait for
-//! that.
+//! them: building them reads every index entry once, which on a large
+//! namespace is long, and a first query should not wait for that.
 //!
 //! For each value index: entries, distinct values, the most common values
 //! with their counts, and equal-depth buckets (each holds the same number

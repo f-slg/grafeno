@@ -13,43 +13,45 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.6.2 (2026-11-29)
 
+Large bulk loads and large namespaces: imports that survive being
+stopped, index builds in bounded memory, and counts, first queries and
+storage reports that no longer read the whole file. Nothing changes in
+the file layout or the HTTP API (still 1).
+
+- **Fixed**: a bulk import (`grafeno import --bulk`, `POST
+  /v1/import?bulk=true`) made its chunks durable only at the end, so a
+  process stopped midway left the file as it was before the import.
+  Chunks are now made durable every million records or minute, and the
+  records are durable before the indexes held back are built, in a
+  transaction of their own. Importing again replaces the records it has,
+  by id.
+- **Fixed**: building an index read every record it covers, with every
+  property, into memory first, then every entry: on a large bulk load
+  the indexes held back could take more memory than the machine had.
+  Over a million records, a value index (also unique, composite, fuzzy,
+  on edges) is now filled as the records are read, in sorted runs of 4
+  million entries; a unique one checks each run against the runs
+  before. Full-text and vector index builds still read their records
+  first.
 - **Changed**: `MATCH (n:Label) RETURN count(n)` (or `count(*)`, or
   without a label) is answered from the label's counter instead of
-  reading every node: 8 ms instead of 5 minutes on 22.6 million records.
-  Only a bare count, read by a reader who sees every record; anything
-  more (a condition, `DISTINCT`, a view) reads the nodes as before, and
-  so do the limits on reads it is measured against.
+  reading every node. Only a bare count, read by a reader who sees every
+  record; anything more (a condition, `DISTINCT`, a view) reads the
+  nodes as before, and so do the limits on reads.
 - **Changed**: the planner's statistics of a namespace over a million
   nodes and edges are built on a thread of their own, and the query that
-  asked plans without them, as before they existed, instead of waiting:
-  a first query on 22.6 million records waited 35 seconds (several
-  minutes from a cold disk) while every index was read twice. They are
-  also built in one pass over each index, the bucket bounds from a
-  uniform sample of 65,536 values (exact for smaller indexes). Closing
-  the database stops that thread and waits for it, so the file is always
-  closed cleanly.
+  asked plans without them, as before they existed, instead of waiting
+  while every index is read. They are built in one pass over each index
+  (it was two), the bucket bounds from a uniform sample of 65,536 values
+  (exact for smaller indexes). Closing the database stops that thread
+  and waits for it, so the file is always closed cleanly.
 - **Changed**: `grafeno storage stats` (and `GET /v1/storage`, `grafeno
   storage status`) read each table's pages once instead of twice: the
   pages in use are the tables' own, without redb's second walk of the
   whole file. `grafeno storage stats --quick` lists each table's entries
   and the file's size without reading any page, at once on any file.
-- **Fixed**: a bulk import (`grafeno import --bulk`, `POST
-  /v1/import?bulk=true`) made its chunks durable only at the end, so a
-  process killed midway left the file as it was before: a load of 22.6
-  million records killed after 33 minutes left an empty file. Chunks are
-  now made durable every million records or minute, and the records are
-  durable before the indexes held back are built; one killed after 4
-  minutes kept 2.58 million records. Importing again replaces the records
-  it has, by id.
-- **Fixed**: building an index over many records read every record with
-  every property into memory first, then every entry: the indexes held
-  back by that load took more than 15 GiB and the process was killed.
-  Over a million records, a value index (also unique, composite, fuzzy,
-  on edges) is now filled as the records are read, in sorted runs of 4
-  million entries; a unique one checks each run against the runs before.
-  Full-text and vector index builds still read their records first.
 
 ## 0.6.1 (2026-11-28)
 
