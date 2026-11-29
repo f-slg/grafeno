@@ -422,7 +422,7 @@ impl Grafeno {
                 ..crate::TrainOptions::default()
             })?
             .len() as u64;
-        Ok(self.compressible(namespaces)?)
+        self.compressible(namespaces)
     }
 
     /// The migration that compresses those of `namespaces` with a trained
