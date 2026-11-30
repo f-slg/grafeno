@@ -644,7 +644,7 @@ exactly these). `GET /v1/about` (public) says what the engine is:
 ```json
 {
   "product": "grafeno",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "api": { "version": 1, "supported": [1] },
   "layout": 18,
   "capabilities": ["namespaces", "nodes", "…", "cluster.groups", "query.split"],

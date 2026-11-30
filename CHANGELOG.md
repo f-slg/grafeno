@@ -13,16 +13,23 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.7.0 (2026-11-29)
+
+Loads that finish by themselves, settings by command and by GQ, and
+entity resolution as patient and person indexes do it: probabilistic
+record linkage (Fellegi-Sunter) trained on the data, blocking passes, and
+weights and biases per field. Counting neighbors, `DISTINCT` and `LIMIT`
+no longer walk what they do not need. Nothing changes in the file layout
+or the HTTP API (still 1): new routes and fields are added beside the old
+ones.
 
 - **Changed**: counting neighbors no longer walks them. `MATCH (a…)-[:T]-(b)
   RETURN a.x, count(b)` (or `count(*)`, `count(r)`, with ORDER BY, SKIP,
   LIMIT and a WHERE on the anchor) counts each anchor's neighbors from the
   adjacency entries, the counted end's label from the label index, and
   `MATCH ()-[r:T]->() RETURN count(r)` counts a type's facts the same way.
-  On a million person records linked to 91 nationality nodes, people per
-  nationality went from over 30 s (the query limit) to 2 s, and the count
-  of the facts to 0.3 s.
+  On a million records linked to 91 nodes, the count per node went from
+  over 30 s (the query limit) to 2 s, and the count of the facts to 0.3 s.
 - **Changed**: a `LIMIT` stops the last step of a pattern once it has its
   rows: ten neighbors of a node with a million facts in 0.35 s, where the
   whole neighborhood was walked first.
