@@ -1171,8 +1171,27 @@ mod system {
         }
         let unit = instance.unit();
         if is_user_instance(instance) {
-            let _ = run("systemctl", &["--user", "disable", "--now", &unit]);
-            if let Some(unit_dir) = user_systemd_dir() {
+            let unit_dir = user_systemd_dir();
+            let unit_exists = unit_dir
+                .as_ref()
+                .is_some_and(|dir| dir.join(&unit).exists());
+            match run("systemctl", &["--user", "disable", "--now", &unit]) {
+                Ok(_) => {}
+                Err(error) => {
+                    // Only ignore failure when the unit is confirmed absent;
+                    // propagate bus/stop failures so settings and data stay intact.
+                    let missing = !unit_exists
+                        && (error.contains("does not exist")
+                            || error.contains("No such file")
+                            || error.contains("not found"));
+                    if !missing {
+                        return Err(format!(
+                            "cannot stop/disable user service {unit} ({error}); keeping settings and data"
+                        ));
+                    }
+                }
+            }
+            if let Some(unit_dir) = unit_dir {
                 let dropin = unit_dir.join(format!("{unit}.d"));
                 if dropin.join("data.conf").exists() {
                     let _ = std::fs::remove_file(dropin.join("data.conf"));
@@ -1250,13 +1269,14 @@ mod system {
 
     /// Whether the service's user may write the folder.
     pub fn not_writable_by_service(instance: &Instance, dir: &Path) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
         if is_user_instance(instance) {
-            // SAFETY: geteuid has no preconditions.
-            let uid = unsafe { libc::geteuid() };
-            let meta = std::fs::metadata(dir).ok()?;
-            return (meta.uid() != uid && meta.mode() & 0o002 == 0).then(|| {
-                "not owned by the current user, so the user service cannot write it".to_owned()
+            let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            let ok = unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+            return (!ok).then(|| {
+                "not writable by the current user, so the user service cannot write it".to_owned()
             });
         }
         let (uid, _) = service_user()?;
