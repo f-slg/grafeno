@@ -1193,6 +1193,17 @@ Under `fellegi_sunter`, each field also gives its `level` (`agree`,
 
 ## Indexes and performance
 
+**Counting neighbors.** `MATCH (n:Country)<-[:citizen_of]-(p:Person)
+RETURN n.name, count(p)` (or `count(*)`, `count(r)`, with ORDER BY, SKIP
+and LIMIT, a WHERE on the anchor) matches the anchor as usual and counts
+each anchor's neighbors from the adjacency entries, the counted end's label
+from the label index: no row is made and no neighbor is read, so a node
+with a million facts is counted in a second or two. `MATCH ()-[r:T]->()
+RETURN count(r)` counts the namespace's facts of a type the same way (the
+ones the time reads, so retracted facts are left out). A `LIMIT` stops the
+last step of a pattern as soon as it has its rows, however many neighbors
+the node has. `PROFILE` says when the count came from the adjacency.
+
 Without an index, a `MATCH` by property reads every node of its label:
 `MATCH (p:Person) WHERE p.age > 32` reads all `Person` nodes. An index on
 the label and property reads only the matching ones.

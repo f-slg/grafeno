@@ -15,6 +15,17 @@ kept first.
 
 ## Unreleased
 
+- **Changed**: counting neighbors no longer walks them. `MATCH (a…)-[:T]-(b)
+  RETURN a.x, count(b)` (or `count(*)`, `count(r)`, with ORDER BY, SKIP,
+  LIMIT and a WHERE on the anchor) counts each anchor's neighbors from the
+  adjacency entries, the counted end's label from the label index, and
+  `MATCH ()-[r:T]->() RETURN count(r)` counts a type's facts the same way.
+  On a million person records linked to 91 nationality nodes, people per
+  nationality went from over 30 s (the query limit) to 2 s, and the count
+  of the facts to 0.3 s.
+- **Changed**: a `LIMIT` stops the last step of a pattern once it has its
+  rows: ten neighbors of a node with a million facts in 0.35 s, where the
+  whole neighborhood was walked first.
 - **Added**: blocking passes for entity resolution. A match rule's
   `blocking` lists passes of keys, a property or functions of one
   (`phonetic_es(first_word(surname))`, `year(born_on)`, `initials`,

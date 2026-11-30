@@ -1633,6 +1633,266 @@ impl<'a> Runner<'a> {
         Ok(Some((name.clone(), ids.len() as u64)))
     }
 
+    /// `MATCH (a…)-[:T]-(b[:L]) [WHERE …] RETURN <values of a>, count(b)`
+    /// (or `count(*)`, `count(r)`, with ORDER BY, SKIP and LIMIT): the
+    /// anchor matched as usual, and each anchor's neighbors counted from
+    /// the adjacency entries (their labels from the label index), with no
+    /// row made and no edge or node read for each. `MATCH ()-[r:T]->()
+    /// RETURN count(r)` counts the namespace's edges the same way. `None`
+    /// when the query is not of that shape.
+    fn count_neighbors(
+        &mut self,
+        query: &Query,
+    ) -> Result<Option<(Vec<String>, Vec<Vec<Value>>)>, QueryError> {
+        let [
+            Clause::Match {
+                optional: false,
+                patterns,
+                valid_at,
+                known_at,
+                filter,
+            },
+            Clause::Return(projection),
+        ] = query.clauses.as_slice()
+        else {
+            return Ok(None);
+        };
+        let [pattern] = patterns.as_slice() else {
+            return Ok(None);
+        };
+        let [(rel, end)] = pattern.steps.as_slice() else {
+            return Ok(None);
+        };
+        let start = &pattern.start;
+        if pattern.path.is_some()
+            || pattern.shortest.is_some()
+            || rel.length.is_some()
+            || !rel.props.is_empty()
+            || projection.distinct
+            || projection.star
+            || projection.filter.is_some()
+            || [valid_at, known_at]
+                .into_iter()
+                .flatten()
+                .any(mentions_variables)
+        {
+            return Ok(None);
+        }
+        // What the plain items, the order and the WHERE read; what is
+        // counted (every count gives the same number: no end is null).
+        let mut read: HashSet<String> = HashSet::new();
+        let mut counts = 0;
+        for item in &projection.items {
+            match &item.expr {
+                Expr::CountStar => counts += 1,
+                Expr::Call {
+                    name,
+                    distinct: false,
+                    args,
+                } if name == "count" => match args.as_slice() {
+                    [Expr::Var(var)]
+                        if [&rel.var, &start.var, &end.var]
+                            .into_iter()
+                            .any(|v| v.as_deref() == Some(var.as_str())) =>
+                    {
+                        counts += 1;
+                    }
+                    _ => return Ok(None),
+                },
+                expr if expr.has_aggregate() => return Ok(None),
+                expr => match free_vars(expr) {
+                    Some(vars) => read.extend(vars),
+                    None => return Ok(None),
+                },
+            }
+        }
+        if counts == 0 {
+            return Ok(None);
+        }
+        let aliases: HashSet<&str> = projection.items.iter().map(|i| i.alias.as_str()).collect();
+        for (expr, _) in &projection.order {
+            // `ORDER BY count(p)`: the item it repeats.
+            if projection.items.iter().any(|item| item.expr == *expr) {
+                continue;
+            }
+            if expr.has_aggregate() {
+                return Ok(None);
+            }
+            match free_vars(expr) {
+                Some(vars) => {
+                    read.extend(vars.into_iter().filter(|v| !aliases.contains(v.as_str())))
+                }
+                None => return Ok(None),
+            }
+        }
+        if let Some(filter) = filter {
+            match free_vars(filter) {
+                Some(vars) => read.extend(vars),
+                None => return Ok(None),
+            }
+        }
+        if rel.var.as_ref().is_some_and(|var| read.contains(var)) {
+            return Ok(None);
+        }
+        let uses = |node: &NodePattern| node.var.as_ref().is_some_and(|var| read.contains(var));
+        let free =
+            |node: &NodePattern| !uses(node) && node.labels.is_empty() && node.props.is_empty();
+        let started = Instant::now();
+        let mut edges = self.time_filter(valid_at.as_ref(), known_at.as_ref(), &Row::new())?;
+        for label in &rel.labels {
+            edges = edges.label(label.clone());
+        }
+        // Neither end matters: the namespace's edges (each once, so only
+        // for a directed step).
+        if free(start) && free(end) && filter.is_none() {
+            if rel.direction == Direction::Both || !read.is_empty() {
+                return Ok(None);
+            }
+            let count = self.read.count_edges(self.ns, &edges)?;
+            self.budget.read(1)?;
+            self.time = edges.clone();
+            let (items, columns) = projection_items(projection, &[])?;
+            let values = items.iter().map(|_| Value::Int(count as i64)).collect();
+            let ctx = self.ctx(&edges);
+            let (_, rows) = project_folded(
+                &ctx,
+                Vec::new(),
+                projection,
+                &[],
+                Some(vec![(values, Row::new())]),
+            )?;
+            self.record(
+                "COUNT",
+                "edges counted from the adjacency entries",
+                1,
+                started,
+            );
+            return Ok(Some((columns, rows)));
+        }
+        // The anchor: the end the rest reads, or the one with labels or
+        // properties; the other end is counted.
+        let anchor_is_start = match (uses(start), uses(end)) {
+            (true, true) => return Ok(None),
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => !(start.labels.is_empty() && start.props.is_empty()),
+        };
+        let (anchor, counted) = if anchor_is_start {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if !counted.props.is_empty() {
+            return Ok(None);
+        }
+        let direction = match (rel.direction, anchor_is_start) {
+            (Direction::Out, false) => Direction::In,
+            (Direction::In, false) => Direction::Out,
+            (direction, _) => direction,
+        };
+        let mut anchor_node = anchor.clone();
+        let anchor_var = anchor_node
+            .var
+            .get_or_insert_with(|| " anchor".to_owned())
+            .clone();
+        let clause = Clause::Match {
+            optional: false,
+            patterns: vec![Pattern {
+                start: anchor_node,
+                steps: Vec::new(),
+                path: None,
+                shortest: None,
+            }],
+            valid_at: valid_at.clone(),
+            known_at: known_at.clone(),
+            filter: filter.clone(),
+        };
+        let flow = self.apply(
+            &clause,
+            Flow {
+                rows: vec![Row::new()],
+                vars: Vec::new(),
+            },
+            None,
+        )?;
+        self.time = edges.clone();
+        let ctx = self.ctx(&edges);
+        let (items, columns) = projection_items(projection, &flow.vars)?;
+        let plain = items.iter().any(|(expr, _)| !expr.has_aggregate());
+        // Groups by the plain values, in the order they first appear.
+        let mut groups: Vec<(Vec<Value>, Row, u64)> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut neighbors = 0u64;
+        for row in &flow.rows {
+            let Some(Value::Node(node)) = row.get(&anchor_var) else {
+                continue;
+            };
+            let found = ctx.neighbor_ids(node.id, direction, &edges)?;
+            let count = if counted.labels.is_empty() {
+                found.len() as u64
+            } else {
+                let mut kept = 0u64;
+                for (_, other) in &found {
+                    if self
+                        .read
+                        .node_has_labels(self.ns, *other, &counted.labels)?
+                    {
+                        kept += 1;
+                    }
+                }
+                kept
+            };
+            neighbors += found.len() as u64;
+            if count == 0 && plain {
+                continue;
+            }
+            let mut values = Vec::with_capacity(items.len());
+            let mut key = String::new();
+            for (expr, _) in &items {
+                if expr.has_aggregate() {
+                    values.push(Value::Null);
+                } else {
+                    let value = eval(&ctx, expr, Scope::Row(row))?;
+                    key.push_str(&value.key());
+                    key.push('\u{1}');
+                    values.push(value);
+                }
+            }
+            match index.get(&key) {
+                Some(&at) => groups[at].2 += count,
+                None => {
+                    index.insert(key, groups.len());
+                    groups.push((values, row.clone(), count));
+                }
+            }
+        }
+        if !plain && groups.is_empty() {
+            groups.push((vec![Value::Null; items.len()], Row::new(), 0));
+        }
+        let output = groups
+            .into_iter()
+            .map(|(mut values, row, count)| {
+                for (value, (expr, _)) in values.iter_mut().zip(&items) {
+                    if expr.has_aggregate() {
+                        *value = Value::Int(count as i64);
+                    }
+                }
+                (values, row)
+            })
+            .collect();
+        let (_, rows) = project_folded(&ctx, Vec::new(), projection, &flow.vars, Some(output))?;
+        self.record(
+            "MATCH",
+            format!(
+                "{} anchors, their {neighbors} neighbors counted from the adjacency entries",
+                flow.rows.len()
+            ),
+            rows.len(),
+            started,
+        );
+        Ok(Some((columns, rows)))
+    }
+
     fn run(mut self, statement: &Statement) -> Result<QueryResult, QueryError> {
         if let Some(max) = self.budget.max_cost() {
             let params = self.params;
@@ -1743,6 +2003,17 @@ impl<'a> Runner<'a> {
                 self.record("COUNT", details, 1, started);
                 return Ok((vec![bare.alias], vec![vec![Value::Int(count as i64)]]));
             }
+        }
+        // `MATCH (a…)-[:T]-(b) RETURN a.x, count(b)`: each anchor's
+        // neighbors counted from the adjacency entries, not read one by one.
+        if self.tx.is_none()
+            && self.slice.is_none()
+            && self.trace.is_none()
+            && self.view.is_none()
+            && self.read.view().is_none()
+            && let Some(counted) = self.count_neighbors(query)?
+        {
+            return Ok(counted);
         }
         let mut flow = Flow {
             rows: vec![Row::new()],

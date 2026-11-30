@@ -287,7 +287,14 @@ impl<'q> Start<'_, 'q> {
         if level == ops.len() {
             return self.finish(ctx, states, out, cap);
         }
-        let next = step(ctx, ops, &states, level, caches)?;
+        let next = step(
+            ctx,
+            ops,
+            &states,
+            level,
+            caches,
+            self.wanted(ops, level, out, cap),
+        )?;
         drop(states);
         self.go_on(ctx, ops, next, level + 1, out, cap, caches)
     }
@@ -319,7 +326,7 @@ impl<'q> Start<'_, 'q> {
                 |ctx, slice: &[Partial]| -> Result<Vec<Row>, QueryError> {
                     let mut rows = Vec::new();
                     for part in slice.chunks(FRONTIER) {
-                        let next = step(ctx, ops, part, level, caches)?;
+                        let next = step(ctx, ops, part, level, caches, None)?;
                         self.go_on(ctx, ops, next, level + 1, &mut rows, None, caches)?;
                     }
                     Ok(rows)
@@ -332,12 +339,21 @@ impl<'q> Start<'_, 'q> {
             return Ok(false);
         }
         for part in states.chunks(FRONTIER) {
-            let next = step(ctx, ops, part, level, caches)?;
+            let wanted = self.wanted(ops, level, out, cap);
+            let next = step(ctx, ops, part, level, caches, wanted)?;
             if self.go_on(ctx, ops, next, level + 1, out, cap, caches)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// How many matches the step at `level` needs to make at most: what
+    /// the cap still wants, when it is the last step and every match it
+    /// makes becomes a row (no row filter left to drop some).
+    fn wanted(&self, ops: &[Op], level: usize, out: &[Row], cap: Option<usize>) -> Option<usize> {
+        let cap = cap?;
+        (level + 1 == ops.len() && self.filter.is_none()).then(|| cap.saturating_sub(out.len()))
     }
 
     /// Complete matches: their paths, the row filter, and the cap.
@@ -378,6 +394,7 @@ fn step(
     states: &[Partial],
     level: usize,
     caches: &Caches,
+    wanted: Option<usize>,
 ) -> Result<Vec<Partial>, QueryError> {
     let op = &ops[level];
     let mut froms: Vec<NodeId> = states
@@ -407,7 +424,10 @@ fn step(
     let mut next = Vec::new();
     for state in states {
         let from = state.nodes[op.from].expect("bound while extending");
-        expand(ctx, caches, level, op, state, from, &mut next)?;
+        expand(ctx, caches, level, op, state, from, &mut next, wanted)?;
+        if wanted.is_some_and(|wanted| next.len() >= wanted) {
+            break;
+        }
     }
     ctx.budget.rows(next.len())?;
     Ok(next)
@@ -488,7 +508,8 @@ fn target_node(
 }
 
 /// Extends a partial match by one step, from what the caches hold, into
-/// `out`.
+/// `out`, until `out` holds `wanted` matches.
+#[allow(clippy::too_many_arguments)]
 fn expand(
     ctx: &Context,
     caches: &Caches,
@@ -497,7 +518,12 @@ fn expand(
     state: &Partial,
     from: NodeId,
     out: &mut Vec<Partial>,
+    wanted: Option<usize>,
 ) -> Result<(), QueryError> {
+    let enough = |out: &Vec<Partial>| wanted.is_some_and(|wanted| out.len() >= wanted);
+    if enough(out) {
+        return Ok(());
+    }
     let (rel, target) = (op.rel, op.target);
     if rel.length.is_none() {
         // Emptied by its bound since the read: read again.
@@ -555,6 +581,9 @@ fn expand(
                 next.row.insert(var.clone(), Value::Edge(edge));
             }
             out.push(next);
+            if enough(out) {
+                return Ok(());
+            }
         }
         return Ok(());
     }
@@ -603,6 +632,9 @@ fn expand(
             next.row.insert(var.clone(), Value::Node(node));
         }
         out.push(next);
+        if enough(out) {
+            return Ok(());
+        }
     }
     Ok(())
 }

@@ -195,6 +195,52 @@ impl ReadTx {
         Ok(visible)
     }
 
+    /// How many edges of the namespace pass `filter` (their labels, the
+    /// time it reads at), from the adjacency entries alone: no edge record
+    /// is read. A view is not applied: callers under one count otherwise.
+    pub fn count_edges(&self, ns: &str, filter: &EdgeFilter) -> Result<u64> {
+        let mut count = 0u64;
+        for item in self.out.range((ns, 0u128, "", 0u128)..).map_err(storage)? {
+            let (key, value) = item.map_err(storage)?;
+            let (key_ns, _, label, edge) = key.value();
+            if key_ns != ns {
+                break;
+            }
+            if !filter.labels.is_empty() && !filter.labels.iter().any(|l| l == label) {
+                continue;
+            }
+            let (other, recorded_at, expired_at, valid_from, valid_to) = value.value();
+            let entry = Adjacent {
+                edge: EdgeId::from_u128(edge),
+                other: NodeId::from_u128(other),
+                recorded_at,
+                expired_at,
+                valid_from,
+                valid_to,
+            };
+            if filter.accepts_entry(&entry) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Whether the node has every one of `labels`, from the label index
+    /// (the node's record is not read).
+    pub fn node_has_labels(&self, ns: &str, node: NodeId, labels: &[String]) -> Result<bool> {
+        for label in labels {
+            if self
+                .labels
+                .get((ns, label.as_str(), node.as_u128()))
+                .map_err(storage)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// How many edges of `node` pass `filter`, counting up to `at_most`
     /// (at most `at_most` entries are read, however many it has). With
     /// [`Direction::Both`], a self-loop counts twice. Under a view that
