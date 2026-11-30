@@ -495,6 +495,8 @@ fn index_row(def: &IndexDef, entries: u64, uses: u64) -> Vec<Value> {
                 "fulltext"
             } else if def.vector.is_some() {
                 "vector"
+            } else if !def.derive.is_empty() {
+                "blocking"
             } else {
                 "value"
             }

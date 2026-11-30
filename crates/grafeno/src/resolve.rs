@@ -41,6 +41,51 @@ pub(crate) const MATCH_RULES: TableDefinition<(&str, &str), &[u8]> =
 /// Nodes of a label compared at most when no index finds candidates.
 pub const SCAN_LIMIT: usize = 20_000;
 
+/// Nodes a value of an exact index may give as candidates: a value held
+/// by more (a sex, a country) says nothing and gives none.
+pub const BLOCK_LIMIT: usize = 1_000;
+
+fn block_limit() -> usize {
+    BLOCK_LIMIT
+}
+
+/// One blocking pass: the nodes whose keys equal the record's are
+/// candidates. Keys are properties or functions of them
+/// (`phonetic_es(first_word(surname))`, `year(born_on)`; see
+/// [`crate::blocking`]). Given as a list of keys, or as `{keys, limit}`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BlockingPass {
+    pub keys: Vec<String>,
+    /// A block of more nodes than this is too common to say anything and
+    /// gives no candidates ([`BLOCK_LIMIT`] by default).
+    #[serde(default = "block_limit")]
+    pub limit: usize,
+}
+
+impl<'de> Deserialize<'de> for BlockingPass {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Keys(Vec<String>),
+            Full {
+                keys: Vec<String>,
+                #[serde(default = "block_limit")]
+                limit: usize,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Keys(keys) => Self {
+                keys,
+                limit: BLOCK_LIMIT,
+            },
+            Wire::Full { keys, limit } => Self { keys, limit },
+        })
+    }
+}
+
 /// From this similarity on, a field agrees (Fellegi-Sunter).
 pub const AGREE: f64 = 0.92;
 /// From this similarity on (below [`AGREE`]), a field partly agrees.
@@ -202,9 +247,22 @@ pub struct MatchRule {
     /// match weight in bits (`fellegi_sunter`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub bias: f64,
+    /// Blocking passes: the candidates of a record are the nodes that
+    /// share every key of a pass with it, over all passes. Without any,
+    /// candidates come from the indexes on the rule's properties.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking: Vec<BlockingPass>,
 }
 
 impl MatchRule {
+    /// The blocking indexes of the rule's passes.
+    pub fn blocking_indexes(&self) -> Result<Vec<crate::IndexDef>> {
+        self.blocking
+            .iter()
+            .map(|pass| crate::IndexDef::blocking(&self.label, &pass.keys))
+            .collect()
+    }
+
     /// A rule for `label` with these fields, by weight, thresholds 0.9
     /// and 0.75.
     pub fn new(label: impl Into<String>, fields: Vec<FieldRule>) -> Self {
@@ -218,6 +276,7 @@ impl MatchRule {
             model: Model::Weighted,
             prior: None,
             bias: 0.0,
+            blocking: Vec::new(),
         }
     }
 }
@@ -240,6 +299,16 @@ impl MatchRule {
         }
         if !self.bias.is_finite() || self.fields.iter().any(|f| !f.bias.is_finite()) {
             return Err(Error::Invalid("a bias is a finite number".into()));
+        }
+        for pass in &self.blocking {
+            if pass.keys.is_empty() || pass.limit == 0 {
+                return Err(Error::Invalid(
+                    "a blocking pass has keys and a limit above 0".into(),
+                ));
+            }
+            for key in &pass.keys {
+                crate::blocking::parse(key)?;
+            }
         }
         if self.prior.is_some_and(|p| !(p > 0.0 && p < 1.0)) {
             return Err(Error::Invalid(
@@ -330,6 +399,9 @@ pub struct Match {
     /// the score is `1 / (1 + 2^-bits)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bits: Option<f64>,
+    /// The blocking passes that found it (their places in the rule).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<usize>,
 }
 
 /// What a score may know of the label beyond the two records.
@@ -432,6 +504,7 @@ pub fn score_in(
                 fields: Vec::new(),
                 neighbors: None,
                 bits: None,
+                passes: Vec::new(),
             };
         }
     }
@@ -519,6 +592,7 @@ pub fn score_in(
         fields,
         neighbors,
         bits: fs.then_some(bits),
+        passes: Vec::new(),
     }
 }
 
@@ -594,11 +668,30 @@ impl ReadTx {
             })
         };
         let mut candidates: BTreeSet<NodeId> = BTreeSet::new();
+        let mut found_by: HashMap<NodeId, Vec<usize>> = HashMap::new();
         let mut indexed = false;
+        // Blocking passes, when the rule has them: the nodes sharing every
+        // key of a pass, a block too common left out.
+        for (at, pass) in rule.blocking.iter().enumerate() {
+            indexed = true;
+            let Some(values) = crate::blocking::keys_of(&pass.keys, &probe.props) else {
+                continue;
+            };
+            let name = crate::index::blocking_index_name(&rule.label, &pass.keys);
+            let block = self.blocking_lookup(ns, &name, &values, pass.limit.saturating_add(1))?;
+            if block.len() > pass.limit {
+                continue;
+            }
+            for id in block {
+                candidates.insert(id);
+                found_by.entry(id).or_default().push(at);
+            }
+        }
         let keys = rule
             .strong_keys
             .iter()
-            .chain(rule.fields.iter().map(|field| &field.key));
+            .chain(rule.fields.iter().map(|field| &field.key))
+            .filter(|_| rule.blocking.is_empty());
         for key in keys {
             let Some(value) = probe.props.get(key) else {
                 continue;
@@ -609,12 +702,12 @@ impl ReadTx {
                     Value::Array(items) => items.clone(),
                     other => vec![other.clone()],
                 } {
-                    candidates.extend(self.index_lookup(
-                        ns,
-                        &def.name,
-                        &IndexRange::Equal(v),
-                        1_000,
-                    )?);
+                    // A value held by too many nodes says nothing.
+                    let block =
+                        self.index_lookup(ns, &def.name, &IndexRange::Equal(v), BLOCK_LIMIT + 1)?;
+                    if block.len() <= BLOCK_LIMIT {
+                        candidates.extend(block);
+                    }
                 }
             }
             if index(key, true).is_some() {
@@ -658,14 +751,16 @@ impl ReadTx {
             } else {
                 None
             };
-            out.push(score_in(
+            let mut found = score_in(
                 rule,
                 &probe.props,
                 Some(&probe_neighbors),
                 &node,
                 node_neighbors.as_ref(),
                 &context,
-            ));
+            );
+            found.passes = found_by.remove(&node.id).unwrap_or_default();
+            out.push(found);
         }
         out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.node.cmp(&b.node)));
         out.truncate(limit);
@@ -1020,9 +1115,16 @@ fn round6(x: f64) -> f64 {
 }
 
 impl WriteTx {
-    /// Declares (or replaces) the match rule of a label.
+    /// Declares (or replaces) the match rule of a label, with the blocking
+    /// indexes of its passes (built now; those of passes it no longer has
+    /// are dropped).
     pub fn set_match_rule(&mut self, ns: &str, rule: &MatchRule) -> Result<()> {
         rule.check()?;
+        let wanted = rule.blocking_indexes()?;
+        self.drop_blocking_indexes(ns, &rule.label, &wanted)?;
+        for def in wanted {
+            self.create_index(ns, def)?;
+        }
         self.note(crate::replication::Touch::MatchRule(
             ns.to_owned(),
             rule.label.clone(),
@@ -1036,8 +1138,35 @@ impl WriteTx {
         Ok(())
     }
 
-    /// Removes the match rule of a label; whether there was one.
+    /// Drops the blocking indexes of `label` other than `keep`.
+    fn drop_blocking_indexes(
+        &mut self,
+        ns: &str,
+        label: &str,
+        keep: &[crate::IndexDef],
+    ) -> Result<()> {
+        let prefix = format!("{label}_block_");
+        let stale: Vec<String> = self
+            .index_defs(ns)?
+            .into_iter()
+            .filter(|def| {
+                !def.derive.is_empty()
+                    && def.label == label
+                    && def.name.starts_with(&prefix)
+                    && !keep.iter().any(|kept| kept.name == def.name)
+            })
+            .map(|def| def.name)
+            .collect();
+        for name in stale {
+            self.drop_index(ns, &name)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the match rule of a label and its blocking indexes; whether
+    /// there was one.
     pub fn delete_match_rule(&mut self, ns: &str, label: &str) -> Result<bool> {
+        self.drop_blocking_indexes(ns, label, &[])?;
         self.note(crate::replication::Touch::MatchRule(
             ns.to_owned(),
             label.to_owned(),

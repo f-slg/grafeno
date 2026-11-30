@@ -15,6 +15,17 @@ kept first.
 
 ## Unreleased
 
+- **Added**: blocking passes for entity resolution. A match rule's
+  `blocking` lists passes of keys, a property or functions of one
+  (`phonetic_es(first_word(surname))`, `year(born_on)`, `initials`,
+  `prefix`, …); a record's candidates are the nodes that share every key
+  of a pass. Storing the rule builds a blocking index per pass, kept up
+  to date by writes and never used by plans (`SHOW INDEXES` kind
+  `blocking`); a block larger than its pass's `limit` gives no
+  candidates; each candidate says which passes found it.
+- **Changed**: without blocking passes, a value of an exact index held by
+  more than 1 000 nodes (a sex, a country) gives no candidates, instead
+  of the first thousand.
 - **Added**: probabilistic record linkage. A match rule takes `model:
   "fellegi_sunter"`: each field agrees, partly agrees or disagrees (its
   `agree` and `partial` similarities), each level adds `weight × log2(m /

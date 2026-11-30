@@ -26,6 +26,7 @@ pub mod algo;
 mod alias;
 mod audit;
 mod backup;
+pub(crate) mod blocking;
 mod changes;
 mod check;
 mod compress;
@@ -113,9 +114,9 @@ pub use planstats::{
 };
 pub use replication::{Bulk, ENTRY_FORMAT, Entry, FENCE, LogPosition, Op};
 pub use resolve::{
-    AGREE, DEFAULT_M, DEFAULT_U, Decision, FieldRule, FieldScore, Level, Match, MatchRule,
-    MatchTraining, MatchTrainingReport, Model, PARTIAL, Probe, SCAN_LIMIT, ScoreContext, score,
-    score_in,
+    AGREE, BLOCK_LIMIT, BlockingPass, DEFAULT_M, DEFAULT_U, Decision, FieldRule, FieldScore, Level,
+    Match, MatchRule, MatchTraining, MatchTrainingReport, Model, PARTIAL, Probe, SCAN_LIMIT,
+    ScoreContext, score, score_in,
 };
 pub use rights::{
     Act, Applies, BUILT_IN_ROLES, Condition, Holder, Object, PUBLIC, Policy, PolicyValue,

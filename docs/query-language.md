@@ -1124,6 +1124,31 @@ CREATE OR REPLACE MATCH RULE FOR :Person {…};
 DROP MATCH RULE FOR :Person IF EXISTS;
 ```
 
+**Blocking.** A record is compared with candidates, not with the whole
+label. Without `blocking`, they come from the indexes on the rule's
+properties: equal values (a value held by more than 1 000 nodes, such as
+a sex, gives none) and similar texts through fuzzy indexes; with neither,
+the first 20 000 nodes of the label. `blocking` declares passes instead:
+the candidates are the nodes that share every key of a pass, over all
+passes. A key is a property or functions of one: `normalize`,
+`phonetic_es`, `soundex`, `first_word`, `last_word`, `initials`,
+`prefix(…, n)`, `year`, `year_month`.
+
+```text
+CREATE OR REPLACE MATCH RULE FOR :Person {
+  blocking: [['phonetic_es(first_word(surname))', 'year(born_on)'],
+             ['born_on'],
+             ['first_word(surname)', 'first_word(name)'],
+             {keys: ['initials(name)', 'initials(surname)', 'year(born_on)'], limit: 500}],
+  fields: […]};
+```
+
+Storing the rule builds a blocking index per pass (`SHOW INDEXES` lists
+them as `blocking`; writes keep them up to date; plans never use them),
+and drops those of passes it no longer has. A block of more nodes than
+its pass's `limit` (1 000) is too common and gives none. Each candidate
+says which passes found it (`passes`).
+
 A property may be compared by several measures, each a field of its
 own. Two models make the score:
 

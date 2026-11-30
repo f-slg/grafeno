@@ -576,3 +576,178 @@ fn training_learns_m_and_u_from_the_data() {
         assert_ne!(found[0].decision, Decision::Different, "{:#?}", found[0]);
     }
 }
+
+/// Blocking passes: candidates are the nodes sharing every key of a pass;
+/// each candidate says which passes found it; a block too common gives
+/// none; the rule keeps its blocking indexes in step.
+#[test]
+fn blocking_passes_find_the_candidates() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = people(&db);
+    db.write(|tx| {
+        for _ in 0..5 {
+            tx.create_node(
+                NS,
+                NewNode::new("Person")
+                    .prop("name", "Someone Else")
+                    .prop("born_on", "2001-01-01")
+                    .prop("city", "Lima"),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let pass = |keys: &[&str], limit: usize| grafeno::BlockingPass {
+        keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        limit,
+    };
+    let blocked = MatchRule {
+        blocking: vec![
+            pass(&["phonetic_es(last_word(name))", "year(born_on)"], 1_000),
+            pass(&["born_on"], 1_000),
+            pass(&["city"], 3),
+        ],
+        ..rule()
+    };
+    db.write(|tx| tx.set_match_rule(NS, &blocked)).unwrap();
+    let read = db.begin_read().unwrap();
+    let names: Vec<String> = read
+        .index_defs(NS)
+        .unwrap()
+        .into_iter()
+        .filter(|def| !def.derive.is_empty())
+        .map(|def| def.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Person_block_born_on",
+            "Person_block_city",
+            "Person_block_phonetic_es_last_word_name_year_born_on",
+        ]
+    );
+    // "Smyth" sounds like "Smith", born the same year: the first pass; the
+    // same date: the second. Lima holds more than three: no candidates.
+    let probe = Probe {
+        label: "Person".into(),
+        props: props(json!({ "name": "Jon Smyth", "born_on": "1980-12-03", "city": "Lima" })),
+        neighbors: Vec::new(),
+    };
+    let found = read.find_matches(NS, &probe, None, 10, None).unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!((found[0].node, found[0].passes.clone()), (ids[0], vec![0]));
+    let probe = Probe {
+        props: props(json!({ "name": "Ana Torres", "born_on": "1980-03-12", "city": "Cusco" })),
+        ..probe
+    };
+    let found = read.find_matches(NS, &probe, None, 10, None).unwrap();
+    assert_eq!((found[0].node, found[0].passes.clone()), (ids[0], vec![1]));
+    // Cusco holds one: the third pass finds Pedro.
+    assert!(
+        found
+            .iter()
+            .any(|m| m.node == ids[3] && m.passes == vec![2])
+    );
+    // Nothing shared: nothing compared, not the whole label.
+    let probe = Probe {
+        props: props(json!({ "name": "Zoe Quux", "born_on": "1999-09-09", "city": "Oslo" })),
+        ..probe
+    };
+    let found = read.find_matches(NS, &probe, None, 10, None).unwrap();
+    assert!(
+        found.iter().all(|m| m.node == ids[4]),
+        "only Oslo: {found:#?}"
+    );
+    drop(read);
+
+    // Writes keep the blocking indexes up to date.
+    let late = db
+        .write(|tx| {
+            tx.create_node(
+                NS,
+                NewNode::new("Person")
+                    .prop("name", "Lucia Smyth")
+                    .prop("born_on", "1980-06-06"),
+            )
+        })
+        .unwrap();
+    let probe = Probe {
+        label: "Person".into(),
+        props: props(json!({ "name": "Lucia Smith", "born_on": "1980-01-01" })),
+        neighbors: Vec::new(),
+    };
+    let read = db.begin_read().unwrap();
+    let found = read.find_matches(NS, &probe, None, 10, None).unwrap();
+    assert!(found.iter().any(|m| m.node == late), "{found:#?}");
+    let report = read.check(NS).unwrap();
+    assert!(
+        report.is_ok(),
+        "the entries agree with the nodes: {report:#?}"
+    );
+    drop(read);
+
+    // A rule without a pass drops its index; without the rule, all go.
+    let fewer = MatchRule {
+        blocking: vec![pass(&["born_on"], 1_000)],
+        ..rule()
+    };
+    db.write(|tx| tx.set_match_rule(NS, &fewer)).unwrap();
+    let blocking = |db: &Grafeno| -> Vec<String> {
+        db.begin_read()
+            .unwrap()
+            .index_defs(NS)
+            .unwrap()
+            .into_iter()
+            .filter(|def| !def.derive.is_empty())
+            .map(|def| def.name)
+            .collect()
+    };
+    assert_eq!(blocking(&db), ["Person_block_born_on"]);
+    db.write(|tx| tx.delete_match_rule(NS, "Person")).unwrap();
+    assert!(blocking(&db).is_empty());
+    // Bad keys are refused.
+    let bad = MatchRule {
+        blocking: vec![pass(&["sounds_like(name)"], 1_000)],
+        ..rule()
+    };
+    assert!(db.write(|tx| tx.set_match_rule(NS, &bad)).is_err());
+}
+
+/// Without passes, a value held by more nodes than [`grafeno::BLOCK_LIMIT`]
+/// gives no candidates: a sex or a country says nothing.
+#[test]
+fn a_common_value_gives_no_candidates() {
+    let db = Grafeno::in_memory().unwrap();
+    db.write(|tx| {
+        for i in 0..=grafeno::BLOCK_LIMIT {
+            tx.create_node(
+                NS,
+                NewNode::new("Person")
+                    .prop("sex", "F")
+                    .prop("code", format!("c{i}")),
+            )?;
+        }
+        tx.create_index(NS, IndexDef::new("Person", "sex"))?;
+        tx.create_index(NS, IndexDef::new("Person", "code"))
+            .map(|_| ())
+    })
+    .unwrap();
+    let rule = MatchRule::new(
+        "Person",
+        vec![
+            field("sex", Measure::Exact, 1.0),
+            field("code", Measure::Exact, 1.0),
+        ],
+    );
+    let probe = Probe {
+        label: "Person".into(),
+        props: props(json!({ "sex": "F", "code": "c7" })),
+        neighbors: Vec::new(),
+    };
+    let found = db
+        .begin_read()
+        .unwrap()
+        .find_matches(NS, &probe, Some(&rule), 10, None)
+        .unwrap();
+    assert_eq!(found.len(), 1, "only c7, not a thousand women");
+}

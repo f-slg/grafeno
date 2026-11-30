@@ -102,6 +102,13 @@ pub struct IndexDef {
     /// with it, and left out of comparisons.
     #[serde(skip)]
     pub storage: Physical,
+    /// A blocking index for entity resolution: one key per property, the
+    /// property turned by functions (`phonetic_es(first_word(surname))`,
+    /// `year(born_on)`, see [`crate::blocking`]). Kept up to date like any
+    /// index, never used by plans: only a match rule's blocking passes
+    /// read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derive: Vec<String>,
 }
 
 /// How an index is stored on this member: ignored when definitions are
@@ -263,9 +270,30 @@ impl IndexDef {
             && self.vector.is_none()
     }
 
-    /// Looked up by value (not fuzzy, not full-text): what plans use.
+    /// Looked up by value (not fuzzy, not full-text, not blocking): what
+    /// plans use.
     pub fn by_value(&self) -> bool {
-        !self.fuzzy && self.fulltext.is_none() && self.vector.is_none()
+        !self.fuzzy && self.fulltext.is_none() && self.vector.is_none() && self.derive.is_empty()
+    }
+
+    /// A blocking index for these keys of a match rule's pass, under its
+    /// name (`Person_block_year_born_on`).
+    pub fn blocking(label: &str, keys: &[String]) -> Result<Self> {
+        let parsed = keys
+            .iter()
+            .map(|spec| crate::blocking::parse(spec))
+            .collect::<Result<Vec<_>>>()?;
+        let Some((first, more)) = parsed.split_first() else {
+            return Err(Error::Invalid("a blocking pass needs keys".into()));
+        };
+        Ok(Self {
+            name: blocking_index_name(label, keys),
+            label: label.to_owned(),
+            key: first.property.clone(),
+            more_keys: more.iter().map(|key| key.property.clone()).collect(),
+            derive: keys.to_vec(),
+            ..Self::default()
+        })
     }
 
     pub(crate) fn composite_keys(&self) -> bool {
@@ -287,6 +315,7 @@ impl IndexDef {
         };
         sorted(self) == sorted(other)
             && self.keys() == other.keys()
+            && self.derive == other.derive
             && self.edges == other.edges
             && self.hyperedges == other.hyperedges
             && self.unique == other.unique
@@ -473,6 +502,9 @@ fn escape_into(out: &mut Vec<u8>, text: &str) {
 /// The entry of a record's properties in `def` (not a fuzzy one), or
 /// `None` if a property is missing or holds what the index cannot.
 pub(crate) fn entry_bytes(def: &IndexDef, props: &Props) -> Option<Vec<u8>> {
+    if !def.derive.is_empty() {
+        return blocking_bytes(&crate::blocking::keys_of(&def.derive, props)?);
+    }
     if !def.composite_keys() {
         return encode_value(props.get(&def.key)?);
     }
@@ -803,6 +835,42 @@ fn lookup(
         .collect())
 }
 
+/// The name of the blocking index of a pass: the label, `_block_`, and
+/// the keys with what is not a letter or digit as `_`.
+pub fn blocking_index_name(label: &str, keys: &[String]) -> String {
+    let mut name = format!("{label}_block");
+    for key in keys {
+        name.push('_');
+        let mut last = '_';
+        for c in key.chars() {
+            let c = if c.is_ascii_alphanumeric() { c } else { '_' };
+            if !(c == '_' && last == '_') {
+                name.push(c);
+            }
+            last = c;
+        }
+        while name.ends_with('_') {
+            name.pop();
+        }
+    }
+    name
+}
+
+/// The entry of blocking keys: one value as it is, several as a
+/// composite entry.
+pub(crate) fn blocking_bytes(values: &[Json]) -> Option<Vec<u8>> {
+    match values {
+        [one] => encode_value(one),
+        many => {
+            let mut out = Vec::new();
+            for value in many {
+                out.extend(component(value)?);
+            }
+            Some(out)
+        }
+    }
+}
+
 /// The ids of the entries between two keys, both included, in key order.
 fn lookup_bytes(
     table: &impl ReadableTable<IndexKey, ()>,
@@ -990,6 +1058,26 @@ impl ReadTx {
             }
         }
         Ok(visible)
+    }
+
+    /// Up to `limit` nodes of blocking index `name` whose keys are `values`.
+    pub(crate) fn blocking_lookup(
+        &self,
+        ns: &str,
+        name: &str,
+        values: &[Json],
+        limit: usize,
+    ) -> Result<Vec<NodeId>> {
+        self.refuse_building(ns, name)?;
+        let Some(bytes) = blocking_bytes(values) else {
+            return Ok(Vec::new());
+        };
+        Ok(
+            lookup_bytes(&self.index_entries, ns, name, &bytes, &bytes, limit)?
+                .into_iter()
+                .map(NodeId::from_u128)
+                .collect(),
+        )
     }
 
     /// Up to `limit` nodes in node index `name` (of any kind: composite,
@@ -1279,7 +1367,33 @@ impl WriteTx {
                 "an index needs a name and a property".into(),
             ));
         }
-        let mut keys = def.keys();
+        if !def.derive.is_empty() {
+            if def.unique
+                || def.required
+                || def.fuzzy
+                || def.edges
+                || def.hyperedges
+                || def.fulltext.is_some()
+                || def.vector.is_some()
+                || def.derive.len() != def.keys().len()
+            {
+                return Err(Error::Invalid(
+                    "a blocking index has one key per node property, and nothing else".into(),
+                ));
+            }
+            for (spec, key) in def.derive.iter().zip(def.keys()) {
+                if crate::blocking::parse(spec)?.property != key {
+                    return Err(Error::Invalid(format!(
+                        "the blocking key {spec:?} is not on the property {key:?}"
+                    )));
+                }
+            }
+        }
+        let mut keys: Vec<String> = if def.derive.is_empty() {
+            def.keys().into_iter().map(str::to_owned).collect()
+        } else {
+            def.derive.clone()
+        };
         keys.sort_unstable();
         keys.dedup();
         if keys.len() != def.keys().len() {

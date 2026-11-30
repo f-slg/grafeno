@@ -489,10 +489,10 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `POST`   | `/v1/{ns}/review/{key}`               | `{action: "link", node}` / `{action: "create", label?}` / `{action: "dismiss"}` | `{node, report}` |
 | `POST`   | `/v1/{ns}/nodes/{id}/mentions`        | `{mentions: [{surface, label?, props?, start?, end?}], default_label?}` | the report |
 | `GET`    | `/v1/{ns}/match-rules`                |                                                         | the match rules of the namespace |
-| `PUT`    | `/v1/{ns}/match-rules/{label}`        | `{strong_keys?, fields: [{key, measure, weight?, bias?, agree?, partial?, m?, u?, frequency?, …}], neighbors?, same?, review?, model?, prior?, bias?}` | the rule (admin) |
+| `PUT`    | `/v1/{ns}/match-rules/{label}`        | `{strong_keys?, fields: [{key, measure, weight?, bias?, agree?, partial?, m?, u?, frequency?, …}], neighbors?, same?, review?, model?, prior?, bias?, blocking?: [[key, …] | {keys, limit?}]}` | the rule (admin) |
 | `DELETE` | `/v1/{ns}/match-rules/{label}`        |                                                         | 204 (admin)                   |
 | `POST`   | `/v1/{ns}/match-rules/{label}/train`  | `{sample?, random_pairs?, candidates?, scan?, iterations?, seed?, save?}` | `{rule, scanned, random_pairs, candidate_pairs, labelled_pairs, matches, iterations}`: trains the rule for the `fellegi_sunter` model on a snapshot and stores it unless `save` is false (admin) |
-| `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?}]` |
+| `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?, passes?}]` |
 | `GET`    | `/v1/{ns}/matches`                    | `?label=&limit=`                                        | `[{a, b, match}]`: pairs the rule calls same or to review |
 | `POST`   | `/v1/{ns}/touch`                      | `{ids}`                                                 | 204                           |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |

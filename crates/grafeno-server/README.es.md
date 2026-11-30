@@ -499,10 +499,10 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 | `POST`   | `/v1/{ns}/review/{key}`               | `{action: "link", node}` / `{action: "create", label?}` / `{action: "dismiss"}` | `{node, report}` |
 | `POST`   | `/v1/{ns}/nodes/{id}/mentions`        | `{mentions: [{surface, label?, props?, start?, end?}], default_label?}` | el informe |
 | `GET`    | `/v1/{ns}/match-rules`                |                                                         | las reglas de coincidencia del namespace |
-| `PUT`    | `/v1/{ns}/match-rules/{label}`        | `{strong_keys?, fields: [{key, measure, weight?, bias?, agree?, partial?, m?, u?, frequency?, …}], neighbors?, same?, review?, model?, prior?, bias?}` | la regla (admin) |
+| `PUT`    | `/v1/{ns}/match-rules/{label}`        | `{strong_keys?, fields: [{key, measure, weight?, bias?, agree?, partial?, m?, u?, frequency?, …}], neighbors?, same?, review?, model?, prior?, bias?, blocking?: [[key, …] | {keys, limit?}]}` | la regla (admin) |
 | `DELETE` | `/v1/{ns}/match-rules/{label}`        |                                                         | 204 (admin)                   |
 | `POST`   | `/v1/{ns}/match-rules/{label}/train`  | `{sample?, random_pairs?, candidates?, scan?, iterations?, seed?, save?}` | `{rule, scanned, random_pairs, candidate_pairs, labelled_pairs, matches, iterations}`: entrena la regla para el modelo `fellegi_sunter` sobre una instantánea y la guarda salvo que `save` sea false (admin) |
-| `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?}]` |
+| `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?, passes?}]` |
 | `GET`    | `/v1/{ns}/matches`                    | `?label=&limit=`                                        | `[{a, b, match}]`: pares que la regla considera iguales o para revisar |
 | `POST`   | `/v1/{ns}/touch`                      | `{ids}`                                                 | 204                           |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |

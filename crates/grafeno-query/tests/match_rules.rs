@@ -123,3 +123,48 @@ fn match_rules_are_declared_trained_and_used_in_gq() {
     assert!(run(&db, "SHOW MATCH RULES").rows.is_empty());
     assert!(fails(&db, "TRAIN MATCH RULE FOR :Person").contains("no match rule"));
 }
+
+/// A rule's blocking passes get their indexes, shown as such and never
+/// used by a query's plan.
+#[test]
+fn blocking_indexes_are_not_used_by_plans() {
+    let db = Grafeno::in_memory().unwrap();
+    people(&db);
+    run(
+        &db,
+        "CREATE MATCH RULE FOR :Person {
+           blocking: [['name'], {keys: ['phonetic_es(first_word(name))', 'year(born)'], limit: 50}],
+           fields: [{key: 'name', measure: 'jaro_winkler'}, {key: 'born', measure: 'date'}]}",
+    );
+    let indexes = run(&db, "SHOW INDEXES");
+    let kind = indexes.columns.iter().position(|c| c == "kind").unwrap();
+    let blocking: Vec<_> = indexes
+        .rows
+        .iter()
+        .filter(|row| row[kind] == Value::Str("blocking".into()))
+        .map(|row| row[0].clone())
+        .collect();
+    assert_eq!(blocking.len(), 2, "{:?}", indexes.rows);
+    let plan = run(
+        &db,
+        "EXPLAIN MATCH (p:Person) WHERE p.name = 'Ana Garcia' RETURN p",
+    );
+    assert!(
+        !format!("{:?}", plan.rows).contains("_block_"),
+        "{:?}",
+        plan.rows
+    );
+    let found = run(
+        &db,
+        "CALL db.match('Person', {name: 'Ana Garcia', born: '1930-01-10'}, 5) YIELD node RETURN count(node)",
+    );
+    assert!(matches!(found.rows[0][0], Value::Int(n) if n > 0));
+    run(&db, "DROP MATCH RULE FOR :Person");
+    let indexes = run(&db, "SHOW INDEXES");
+    assert!(
+        indexes
+            .rows
+            .iter()
+            .all(|row| row[kind] != Value::Str("blocking".into()))
+    );
+}
