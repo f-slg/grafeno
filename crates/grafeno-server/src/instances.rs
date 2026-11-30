@@ -2,12 +2,16 @@
 //! server of its own: `grafeno setup` initializes one, `grafeno instances`
 //! lists, drops and rolls them back, and `grafeno doctor` checks them.
 //!
-//! On Linux an instance is a settings file in `/etc/grafeno` and a systemd
-//! unit: `default` is `grafeno.toml`, served by `grafeno.service` with its
-//! data in `/var/lib/grafeno`; any other name is `<name>.toml`, served by
-//! the templated `grafeno@<name>.service` with its data in
-//! `/var/lib/grafeno/<name>`. On Windows there is one instance, the
-//! `Grafeno` service with `C:\ProgramData\Grafeno\grafeno.toml`.
+//! On Linux a system instance is a settings file in `/etc/grafeno` and a
+//! systemd unit: `default` is `grafeno.toml`, served by `grafeno.service`
+//! with its data in `/var/lib/grafeno`; any other name is `<name>.toml`,
+//! served by the templated `grafeno@<name>.service` with its data in
+//! `/var/lib/grafeno/<name>`. A non-root user service installed by
+//! `install.sh --service` keeps its settings in
+//! `${XDG_CONFIG_HOME:-$HOME/.config}/grafeno`, its data in
+//! `${XDG_DATA_HOME:-$HOME/.local/share}/grafeno`, and its unit under
+//! `systemctl --user`. On Windows there is one instance, the `Grafeno`
+//! service with `C:\ProgramData\Grafeno\grafeno.toml`.
 //!
 //! `GRAFENO_CONFIG_DIR` and `GRAFENO_DATA_DIR` move the two folders (for
 //! tests and unusual layouts).
@@ -90,15 +94,78 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The folder of the settings files.
-pub fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("GRAFENO_CONFIG_DIR") {
+#[cfg(any(unix, test))]
+fn resolve_user_dir(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    fallback_rel: &[&str],
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("grafeno"));
+    }
+    let home = home.filter(|v| !v.is_empty())?;
+    let mut path = PathBuf::from(home);
+    for segment in fallback_rel {
+        path.push(segment);
+    }
+    path.push("grafeno");
+    Some(path)
+}
+
+#[cfg(unix)]
+fn user_config_dir() -> Option<PathBuf> {
+    resolve_user_dir(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+        &[".config"],
+    )
+}
+
+#[cfg(unix)]
+fn user_data_dir() -> Option<PathBuf> {
+    resolve_user_dir(
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+        &[".local", "share"],
+    )
+}
+
+fn resolve_config_dir(
+    env_dir: Option<std::ffi::OsString>,
+    is_root: bool,
+    system_dir: PathBuf,
+    user_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = env_dir {
         return PathBuf::from(dir);
     }
-    config::default_path()
+    if !is_root && list_in(&system_dir).is_empty() {
+        if let Some(dir) = user_dir.filter(|d| !list_in(d).is_empty()) {
+            return dir;
+        }
+    }
+    system_dir
+}
+
+/// The folder of the settings files.
+pub fn config_dir() -> PathBuf {
+    let default_dir = config::default_path()
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        resolve_config_dir(
+            std::env::var_os("GRAFENO_CONFIG_DIR"),
+            system::is_root(),
+            default_dir,
+            user_config_dir(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        resolve_config_dir(std::env::var_os("GRAFENO_CONFIG_DIR"), true, default_dir, None)
+    }
 }
 
 /// The folder the instances' data goes in by default.
@@ -109,13 +176,19 @@ pub fn data_dir() -> PathBuf {
     if cfg!(windows) {
         config_dir().join("data")
     } else {
+        #[cfg(unix)]
+        if !system::is_root() && user_config_dir().is_some_and(|dir| config_dir() == dir) {
+            if let Some(dir) = user_data_dir() {
+                return dir;
+            }
+        }
         PathBuf::from("/var/lib/grafeno")
     }
 }
 
-/// Every instance with a settings file, the default first.
-pub fn list() -> Vec<Instance> {
-    let mut found: Vec<Instance> = std::fs::read_dir(config_dir())
+/// Every instance with a settings file in `dir`, the default first.
+fn list_in(dir: &Path) -> Vec<Instance> {
+    let mut found: Vec<Instance> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -136,6 +209,11 @@ pub fn list() -> Vec<Instance> {
         .collect();
     found.sort_by(|a, b| (a.name != DEFAULT, &a.name).cmp(&(b.name != DEFAULT, &b.name)));
     found
+}
+
+/// Every instance with a settings file, the default first.
+pub fn list() -> Vec<Instance> {
+    list_in(&config_dir())
 }
 
 // ---------------------------------------------------------------- setup
@@ -647,7 +725,7 @@ pub fn doctor(instance: &Instance) -> Vec<Finding> {
             Verdict::Ok,
             format!("data folder {}", dir.display()),
         ));
-        if let Some(problem) = system::not_writable_by_service(&dir) {
+        if let Some(problem) = system::not_writable_by_service(instance, &dir) {
             found.push(finding(
                 Verdict::Fail,
                 format!("{}: {problem}", dir.display()),
@@ -940,9 +1018,25 @@ mod system {
         }
     }
 
-    fn is_root() -> bool {
+    pub(super) fn is_root() -> bool {
         // SAFETY: geteuid has no preconditions.
         unsafe { libc::geteuid() == 0 }
+    }
+
+    fn is_user_instance(instance: &Instance) -> bool {
+        !is_root() && user_config_dir().is_some_and(|dir| instance.config.starts_with(&dir))
+    }
+
+    fn user_systemd_dir() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
+        Some(base.join("systemd").join("user"))
     }
 
     /// The uid and gid of the `grafeno` system user, if there is one.
@@ -1076,6 +1170,18 @@ mod system {
             return Ok(());
         }
         let unit = instance.unit();
+        if is_user_instance(instance) {
+            let _ = run("systemctl", &["--user", "disable", "--now", &unit]);
+            if let Some(unit_dir) = user_systemd_dir() {
+                let dropin = unit_dir.join(format!("{unit}.d"));
+                if dropin.join("data.conf").exists() {
+                    let _ = std::fs::remove_file(dropin.join("data.conf"));
+                    let _ = std::fs::remove_dir(&dropin);
+                }
+            }
+            let _ = run("systemctl", &["--user", "daemon-reload"]);
+            return Ok(());
+        }
         let _ = run("systemctl", &["disable", "--now", &unit]);
         let dropin = PathBuf::from(format!("/etc/systemd/system/{unit}.d"));
         if dropin.join("data.conf").exists() {
@@ -1088,7 +1194,12 @@ mod system {
 
     pub fn stop(instance: &Instance) -> Result<(), String> {
         if systemd() {
-            let _ = run("systemctl", &["stop", &instance.unit()]);
+            let unit = instance.unit();
+            if is_user_instance(instance) {
+                let _ = run("systemctl", &["--user", "stop", &unit]);
+            } else {
+                let _ = run("systemctl", &["stop", &unit]);
+            }
         }
         Ok(())
     }
@@ -1098,15 +1209,30 @@ mod system {
             return None;
         }
         let unit = instance.unit();
-        let active = Command::new("systemctl")
-            .args(["is-active", &unit])
-            .output()
-            .ok()?;
+        let user = is_user_instance(instance);
+        let active = if user {
+            Command::new("systemctl")
+                .args(["--user", "is-active", &unit])
+                .output()
+                .ok()?
+        } else {
+            Command::new("systemctl")
+                .args(["is-active", &unit])
+                .output()
+                .ok()?
+        };
         let detail = String::from_utf8_lossy(&active.stdout).trim().to_owned();
-        let enabled = Command::new("systemctl")
-            .args(["is-enabled", &unit])
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let enabled = if user {
+            Command::new("systemctl")
+                .args(["--user", "is-enabled", &unit])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        } else {
+            Command::new("systemctl")
+                .args(["is-enabled", &unit])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
         Some(ServiceState {
             unit,
             active: active.status.success(),
@@ -1123,8 +1249,16 @@ mod system {
     }
 
     /// Whether the service's user may write the folder.
-    pub fn not_writable_by_service(dir: &Path) -> Option<String> {
+    pub fn not_writable_by_service(instance: &Instance, dir: &Path) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
+        if is_user_instance(instance) {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let meta = std::fs::metadata(dir).ok()?;
+            return (meta.uid() != uid && meta.mode() & 0o002 == 0).then(|| {
+                "not owned by the current user, so the user service cannot write it".to_owned()
+            });
+        }
         let (uid, _) = service_user()?;
         let meta = std::fs::metadata(dir).ok()?;
         (meta.uid() != uid && meta.mode() & 0o002 == 0).then(|| {
@@ -1188,7 +1322,7 @@ mod system {
         })
     }
 
-    pub fn not_writable_by_service(_dir: &Path) -> Option<String> {
+    pub fn not_writable_by_service(_instance: &Instance, _dir: &Path) -> Option<String> {
         None
     }
 }
@@ -1208,6 +1342,74 @@ mod tests {
         if cfg!(unix) {
             assert!(check_name("team_2-b").is_ok());
         }
+    }
+
+    #[test]
+    fn user_dir_respects_xdg_and_home_fallback() {
+        assert_eq!(
+            resolve_user_dir(
+                Some("/custom/xdg".into()),
+                Some("/home/alice".into()),
+                &[".config"],
+            ),
+            Some(PathBuf::from("/custom/xdg/grafeno"))
+        );
+        assert_eq!(
+            resolve_user_dir(Some("".into()), Some("/home/alice".into()), &[".config"]),
+            Some(PathBuf::from("/home/alice/.config/grafeno"))
+        );
+        assert_eq!(
+            resolve_user_dir(None, Some("/home/alice".into()), &[".local", "share"]),
+            Some(PathBuf::from("/home/alice/.local/share/grafeno"))
+        );
+        assert_eq!(resolve_user_dir(None, None, &[".config"]), None);
+    }
+
+    #[test]
+    fn config_dir_falls_back_to_user_instances_when_not_root() {
+        let base = std::env::temp_dir().join(format!("grafeno-cfgdir-{}", grafeno::NodeId::new()));
+        let sys_dir = base.join("etc");
+        let user_dir = base.join("user");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        // No instances anywhere: keep system_dir.
+        assert_eq!(
+            resolve_config_dir(None, false, sys_dir.clone(), Some(user_dir.clone())),
+            sys_dir
+        );
+
+        // User instance exists and system_dir is empty: pick user_dir when non-root.
+        std::fs::write(user_dir.join("grafeno.toml"), "addr = \"127.0.0.1:7810\"\n").unwrap();
+        assert_eq!(
+            resolve_config_dir(None, false, sys_dir.clone(), Some(user_dir.clone())),
+            user_dir
+        );
+        // Root always stays on system_dir.
+        assert_eq!(
+            resolve_config_dir(None, true, sys_dir.clone(), Some(user_dir.clone())),
+            sys_dir
+        );
+        // Explicit GRAFENO_CONFIG_DIR always wins.
+        let explicit = base.join("override");
+        assert_eq!(
+            resolve_config_dir(
+                Some(explicit.clone().into_os_string()),
+                false,
+                sys_dir.clone(),
+                Some(user_dir.clone()),
+            ),
+            explicit
+        );
+
+        // If a system instance also exists, system_dir takes precedence.
+        std::fs::write(sys_dir.join("grafeno.toml"), "addr = \"127.0.0.1:7810\"\n").unwrap();
+        assert_eq!(
+            resolve_config_dir(None, false, sys_dir.clone(), Some(user_dir.clone())),
+            sys_dir
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
