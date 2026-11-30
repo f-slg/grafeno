@@ -237,36 +237,24 @@ fn damage(rng: &mut Rng, p: &Person) -> (Person, &'static str) {
 }
 
 fn rule() -> MatchRule {
+    let field = |key: &str, measure: Measure, weight: f64| FieldRule {
+        weight,
+        ..FieldRule::new(key, measure)
+    };
     MatchRule {
-        label: "Person".into(),
-        strong_keys: Vec::new(),
-        fields: vec![
-            FieldRule {
-                key: "name".into(),
-                measure: Measure::Dice { n: 3 },
-                weight: 2.0,
-            },
-            FieldRule {
-                key: "name".into(),
-                measure: Measure::Tokens,
-                weight: 0.5,
-            },
-            FieldRule {
-                key: "born_on".into(),
-                // Birth dates: a near miss is a different person; a swapped
-                // day and month still scores 0.8.
-                measure: Measure::Date { days: 30.0 },
-                weight: 2.0,
-            },
-            FieldRule {
-                key: "city".into(),
-                measure: Measure::Exact,
-                weight: 0.5,
-            },
-        ],
-        neighbors: 0.0,
         same: 0.85,
         review: 0.7,
+        ..MatchRule::new(
+            "Person",
+            vec![
+                field("name", Measure::Dice { n: 3 }, 2.0),
+                field("name", Measure::Tokens, 0.5),
+                // Birth dates: a near miss is a different person; a swapped
+                // day and month still scores 0.8.
+                field("born_on", Measure::Date { days: 30.0 }, 2.0),
+                field("city", Measure::Exact, 0.5),
+            ],
+        )
     }
 }
 

@@ -15,6 +15,24 @@ kept first.
 
 ## Unreleased
 
+- **Added**: probabilistic record linkage. A match rule takes `model:
+  "fellegi_sunter"`: each field agrees, partly agrees or disagrees (its
+  `agree` and `partial` similarities), each level adds `weight × log2(m /
+  u) + bias` bits, an equal value can weigh by how common it is among
+  the label's nodes (`frequency`), and the bits with the prior make the
+  probability of a match; `db.match` and `POST /v1/{ns}/match` give each
+  field's `level` and `bits` and the match weight. `TRAIN MATCH RULE FOR
+  :Label` and `POST /v1/{ns}/match-rules/{label}/train` estimate `u`
+  from random pairs and `m` by expectation maximization. On a million
+  person records with typing errors, the trained rule found the right
+  record first in every case and brought the records of other people
+  left to review from 18-51% (by weight) to 2.5-6%.
+- **Added**: a field's `bias` (added to its similarity, or to its bits)
+  and a rule's `bias`, beside the weights; a property compared by
+  several measures weighs each by its own weight.
+- **Added**: match rules in GQ: `SHOW MATCH RULES`, `CREATE [OR REPLACE]
+  MATCH RULE FOR :Label {…}`, `DROP MATCH RULE FOR :Label [IF EXISTS]`
+  and `TRAIN MATCH RULE FOR :Label [{…}]`.
 - **Fixed**: `RETURN DISTINCT` and `WITH DISTINCT` right after a `MATCH`
   fold its rows as they are made, as aggregates do, holding one row for
   each distinct value: on a million nodes, `RETURN DISTINCT p.kind` held

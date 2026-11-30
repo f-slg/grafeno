@@ -252,23 +252,17 @@ fn single_phrases_wait_dismissed_ones_go_and_agents_use_match_rules() {
             tx.set_match_rule(
                 NS,
                 &MatchRule {
-                    label: "Person".into(),
                     strong_keys: vec!["email".into()],
-                    fields: vec![
-                        FieldRule {
-                            key: "name".into(),
-                            measure: Measure::JaroWinkler,
-                            weight: 2.0,
-                        },
-                        FieldRule {
-                            key: "born_on".into(),
-                            measure: Measure::Date { days: 30.0 },
-                            weight: 1.0,
-                        },
-                    ],
-                    neighbors: 0.0,
-                    same: 0.9,
-                    review: 0.75,
+                    ..MatchRule::new(
+                        "Person",
+                        vec![
+                            FieldRule {
+                                weight: 2.0,
+                                ..FieldRule::new("name", Measure::JaroWinkler)
+                            },
+                            FieldRule::new("born_on", Measure::Date { days: 30.0 }),
+                        ],
+                    )
                 },
             )?;
             Ok(ana)

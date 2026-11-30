@@ -65,16 +65,9 @@ fn replay(from: &Grafeno, onto: &Grafeno, after: u64) -> usize {
 
 fn rule() -> MatchRule {
     MatchRule {
-        label: "Person".into(),
         strong_keys: vec!["email".into()],
-        fields: vec![FieldRule {
-            key: "name".into(),
-            measure: Measure::JaroWinkler,
-            weight: 1.0,
-        }],
-        neighbors: 0.0,
-        same: 0.9,
         review: 0.7,
+        ..MatchRule::new("Person", vec![FieldRule::new("name", Measure::JaroWinkler)])
     }
 }
 

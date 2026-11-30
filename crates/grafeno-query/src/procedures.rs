@@ -48,8 +48,8 @@ pub(crate) const PROCEDURES: &[Procedure] = &[
     Procedure {
         name: "db.match",
         args: "label, properties, limit = 10",
-        columns: &["node", "score", "decision", "fields"],
-        description: "Nodes that may be the record described by the properties, by the label's match rule: score, decision (same, review, different) and each field's similarity.",
+        columns: &["node", "score", "decision", "fields", "bits"],
+        description: "Nodes that may be the record described by the properties, by the label's match rule: score, decision (same, review, different), each field's similarity (and level and bits under fellegi_sunter) and the match weight in bits (fellegi_sunter).",
     },
     Procedure {
         name: "db.searchFuzzy",
@@ -723,6 +723,7 @@ pub(crate) fn call(
                     Value::Float(found.score),
                     Value::from_json(&decision),
                     Value::from_json(&fields),
+                    found.bits.map_or(Value::Null, Value::Float),
                 ]);
             }
             rows

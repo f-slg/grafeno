@@ -578,6 +578,143 @@ fn subscription_row(subscription: grafeno::Subscription) -> Vec<Value> {
 }
 
 /// Event subscription statements (16.10).
+fn no_writer() -> QueryError {
+    QueryError::runtime("match rule statements need a write transaction")
+}
+
+/// `SHOW MATCH RULES`, `CREATE [OR REPLACE] MATCH RULE`, `DROP MATCH
+/// RULE` and `TRAIN MATCH RULE`.
+fn run_match_rules(
+    read: &ReadTx,
+    tx: Option<&mut WriteTx>,
+    ns: &str,
+    op: &crate::ast::MatchRuleOp,
+    params: &Params,
+    limits: &Limits,
+) -> Result<QueryResult, QueryError> {
+    use crate::ast::MatchRuleOp;
+    let result = |columns: &[&str], rows: Vec<Vec<Value>>| QueryResult {
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        rows,
+        stats: WriteStats::default(),
+        profile: None,
+        trace: None,
+    };
+    let json = |rule: &grafeno::MatchRule| -> Result<Value, QueryError> {
+        serde_json::to_value(rule)
+            .map(|json| Value::from_json(&json))
+            .map_err(|e| QueryError::runtime(e.to_string()))
+    };
+    let map_of = |expr: &Expr,
+                  what: &str|
+     -> Result<serde_json::Map<String, serde_json::Value>, QueryError> {
+        match crate::plan::constant(expr, Some(params)).map(|value| value.to_json()) {
+            Some(serde_json::Value::Object(map)) => Ok(map),
+            _ => Err(QueryError::runtime(format!(
+                "{what} is a map literal or a parameter holding one"
+            ))),
+        }
+    };
+    match op {
+        MatchRuleOp::Show => {
+            let mut rows = Vec::new();
+            for rule in read.match_rules(ns)? {
+                rows.push(vec![Value::Str(rule.label.clone()), json(&rule)?]);
+            }
+            Ok(result(&["label", "rule"], rows))
+        }
+        MatchRuleOp::Create {
+            label,
+            replace,
+            rule,
+        } => {
+            let tx = tx.ok_or_else(no_writer)?;
+            let mut map = map_of(rule, "the rule")?;
+            map.insert("label".into(), serde_json::Value::String(label.clone()));
+            let rule: grafeno::MatchRule =
+                serde_json::from_value(serde_json::Value::Object(map))
+                    .map_err(|e| QueryError::runtime(format!("the match rule: {e}")))?;
+            if !replace && tx.match_rules(ns)?.iter().any(|r| &r.label == label) {
+                return Err(QueryError::runtime(format!(
+                    ":{label} has a match rule already (CREATE OR REPLACE replaces it)"
+                )));
+            }
+            tx.set_match_rule(ns, &rule)?;
+            Ok(result(
+                &["label", "rule"],
+                vec![vec![Value::Str(label.clone()), json(&rule)?]],
+            ))
+        }
+        MatchRuleOp::Drop { label, if_exists } => {
+            let tx = tx.ok_or_else(no_writer)?;
+            let dropped = tx.delete_match_rule(ns, label)?;
+            if !dropped && !*if_exists {
+                return Err(QueryError::runtime(format!(
+                    ":{label} has no match rule (IF EXISTS ignores that)"
+                )));
+            }
+            Ok(result(
+                &["label", "dropped"],
+                vec![vec![Value::Str(label.clone()), Value::Bool(dropped)]],
+            ))
+        }
+        MatchRuleOp::Train { label, options } => {
+            if limits
+                .view
+                .as_ref()
+                .is_some_and(|view| view.per_record(ns) || !view.reads(ns))
+            {
+                return Err(QueryError {
+                    forbidden: true,
+                    ..QueryError::runtime(
+                        "training a match rule reads every record and property of the namespace",
+                    )
+                });
+            }
+            let mut map = match options {
+                Some(expr) => map_of(expr, "the training options")?,
+                None => serde_json::Map::new(),
+            };
+            let save = match map.remove("save") {
+                None => true,
+                Some(serde_json::Value::Bool(save)) => save,
+                Some(_) => return Err(QueryError::runtime("save is true or false")),
+            };
+            let training: grafeno::MatchTraining =
+                serde_json::from_value(serde_json::Value::Object(map))
+                    .map_err(|e| QueryError::runtime(format!("the training options: {e}")))?;
+            let report = read.train_match_rule(ns, label, &training)?;
+            if save {
+                tx.ok_or_else(no_writer)?.set_match_rule(ns, &report.rule)?;
+            }
+            Ok(result(
+                &[
+                    "label",
+                    "rule",
+                    "scanned",
+                    "random_pairs",
+                    "candidate_pairs",
+                    "labelled_pairs",
+                    "matches",
+                    "iterations",
+                    "saved",
+                ],
+                vec![vec![
+                    Value::Str(label.clone()),
+                    json(&report.rule)?,
+                    Value::Int(report.scanned as i64),
+                    Value::Int(report.random_pairs as i64),
+                    Value::Int(report.candidate_pairs as i64),
+                    Value::Int(report.labelled_pairs as i64),
+                    Value::Float(report.matches),
+                    Value::Int(report.iterations as i64),
+                    Value::Bool(save),
+                ]],
+            ))
+        }
+    }
+}
+
 fn run_events(
     read: &ReadTx,
     tx: Option<&mut WriteTx>,
@@ -772,6 +909,7 @@ fn run_schema(
             crate::access::run(read, tx, access, params, limits.access.as_ref())
         }
         Schema::ShowSettings | Schema::Server(_) => run_settings(schema, limits),
+        Schema::MatchRule(op) => run_match_rules(read, tx, ns, op, params, limits),
         Schema::Namespace(op) => {
             let tx = tx.ok_or_else(|| {
                 QueryError::runtime("namespace statements need a write transaction")
@@ -4820,6 +4958,18 @@ fn explain(
             Schema::ShowNamespaces => "list the namespaces".into(),
             Schema::ShowAliases => "list the aliases".into(),
             Schema::ShowSettings => "list the server's settings".into(),
+            Schema::MatchRule(op) => match op {
+                crate::ast::MatchRuleOp::Show => "list the match rules".into(),
+                crate::ast::MatchRuleOp::Create { label, .. } => {
+                    format!("declare the match rule of :{label}")
+                }
+                crate::ast::MatchRuleOp::Drop { label, .. } => {
+                    format!("drop the match rule of :{label}")
+                }
+                crate::ast::MatchRuleOp::Train { label, .. } => format!(
+                    "train the match rule of :{label} on its nodes (it reads a sample of them) and store it"
+                ),
+            },
             Schema::Server(crate::ast::ServerOp::Set { key, .. }) => {
                 format!("set the setting {key}")
             }

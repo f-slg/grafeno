@@ -55,6 +55,28 @@ pub(crate) enum Schema {
     ShowSettings,
     /// `ALTER SERVER SET key = value` / `ALTER SERVER RESET key`.
     Server(ServerOp),
+    /// Match rules for entity resolution.
+    MatchRule(MatchRuleOp),
+}
+
+/// `SHOW MATCH RULES`, `CREATE [OR REPLACE] MATCH RULE FOR :L {…}`,
+/// `DROP MATCH RULE FOR :L [IF EXISTS]`, `TRAIN MATCH RULE FOR :L [{…}]`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MatchRuleOp {
+    Show,
+    Create {
+        label: String,
+        replace: bool,
+        rule: Expr,
+    },
+    Drop {
+        label: String,
+        if_exists: bool,
+    },
+    Train {
+        label: String,
+        options: Option<Expr>,
+    },
 }
 
 /// A change to the server's settings.
@@ -177,6 +199,7 @@ impl Statement {
                 | Schema::ShowAliases
                 | Schema::ShowSettings
                 | Schema::Server(_)
+                | Schema::MatchRule(MatchRuleOp::Show)
                 | Schema::Events(EventsOp::Show),
             ) => false,
             Some(Schema::Access(access)) => access.writes(),

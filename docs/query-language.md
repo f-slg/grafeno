@@ -1103,20 +1103,68 @@ never unique and is not used for `=` or ranges (an exact index can sit
 beside it on the same property).
 
 **Match rules.** Deciding that a record and a node are the same thing
-takes more than one field. A match rule, declared per label through the
-API (`PUT /v1/{ns}/match-rules/{label}`, see the server's README), says
-which properties identify (strong keys: equal means the same, different
-means not), which properties compare and with what measure and weight,
-whether shared neighbors count, and two thresholds: `same` and `review`.
+takes more than one field. A match rule, declared per label in GQ or
+through the API (`PUT /v1/{ns}/match-rules/{label}`, see the server's
+README), says which properties identify (strong keys: equal means the
+same, different means not), which properties compare and with what
+measure and weight, whether shared neighbors count, and two thresholds:
+`same` and `review`.
+
+```text
+CREATE MATCH RULE FOR :Person {
+  strong_keys: ['national_id'], model: 'fellegi_sunter', same: 0.95, review: 0.5,
+  fields: [{key: 'surname', measure: 'jaro_winkler', frequency: true},
+           {key: 'name', measure: 'jaro_winkler', weight: 1.5},
+           {key: 'name', measure: 'phonetic_es', weight: 0.5, bias: -0.5},
+           {key: 'born_on', measure: 'date', days: 365},
+           {key: 'sex', measure: 'exact'}]};
+TRAIN MATCH RULE FOR :Person {sample: 300, random_pairs: 50000};
+SHOW MATCH RULES;
+CREATE OR REPLACE MATCH RULE FOR :Person {…};
+DROP MATCH RULE FOR :Person IF EXISTS;
+```
+
+A property may be compared by several measures, each a field of its
+own. Two models make the score:
+
+- `weighted` (the default): the similarities averaged by weight. A
+  field's `bias` is added to its similarity (kept within 0 and 1), the
+  rule's `bias` to the score.
+- `fellegi_sunter`: probabilistic record linkage. A field agrees (its
+  similarity from `agree`, 0.92 by default), partly agrees (from
+  `partial`, 0.75) or disagrees, and each level adds `weight × log2(m /
+  u) + bias` bits: `m` is how often the level happens between records of
+  the same thing, `u` between records of different things. With
+  `frequency: true`, an equal value weighs by how common it is among the
+  label's nodes (an exact index on the property counts them): sharing
+  "Garcia" says less than sharing a rare surname. The bits, with the
+  prior (`prior`, one over the label's nodes by default) and the rule's
+  `bias`, make the probability of a match, the score: `1 / (1 +
+  2^-bits)`.
+
+`TRAIN MATCH RULE` estimates `u` from random pairs of nodes and `m` by
+expectation maximization over the pairs of a node and the candidates a
+search finds (a strong key on both sides says whether a pair is the same
+thing), then stores the rule with the `fellegi_sunter` model; options
+`sample` (200), `random_pairs` (20 000), `candidates` (10), `scan` (nodes
+read to draw the samples from, 200 000; 0 for all), `iterations`, `seed`,
+and `save: false` to see the rule without storing it. It reads a sample of
+the label and holds the writer while it runs; `POST
+/v1/{ns}/match-rules/{label}/train` trains on a snapshot instead. Match
+rule statements need the `schema` privilege; `SHOW MATCH RULES` reads.
 `db.match` scores the candidates its indexes find (fuzzy indexes for
 similar text, exact ones for equal values; without either, the first
 20 000 nodes of the label) and explains every score:
 
 ```text
 CALL db.match('Person', {name: 'Jon Smyth', born_on: '1980-03-12'}, 3)
-YIELD node, score, decision, fields
-RETURN node.name, score, decision, [f IN fields | f.key + ': ' + toString(f.similarity)];
+YIELD node, score, decision, fields, bits
+RETURN node.name, score, decision, bits,
+       [f IN fields | f.key + ': ' + toString(f.similarity) + ' ' + f.level];
 ```
+
+Under `fellegi_sunter`, each field also gives its `level` (`agree`,
+`partial`, `disagree`) and `bits`, and `bits` is the match weight.
 
 ## Indexes and performance
 

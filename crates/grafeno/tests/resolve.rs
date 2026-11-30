@@ -4,36 +4,31 @@
 
 use grafeno::textsim::Measure;
 use grafeno::{
-    Decision, FieldRule, Grafeno, IndexDef, MatchRule, NewEdge, NewNode, NodeId, Probe, Props,
+    Decision, FieldRule, Grafeno, IndexDef, Level, MatchRule, MatchTraining, Model, NewEdge,
+    NewNode, NodeId, Probe, Props,
 };
 use serde_json::json;
 
 const NS: &str = "people";
 
+fn field(key: &str, measure: Measure, weight: f64) -> FieldRule {
+    FieldRule {
+        weight,
+        ..FieldRule::new(key, measure)
+    }
+}
+
 fn rule() -> MatchRule {
     MatchRule {
-        label: "Person".into(),
         strong_keys: vec!["email".into()],
-        fields: vec![
-            FieldRule {
-                key: "name".into(),
-                measure: Measure::JaroWinkler,
-                weight: 2.0,
-            },
-            FieldRule {
-                key: "born_on".into(),
-                measure: Measure::Date { days: 365.0 },
-                weight: 1.0,
-            },
-            FieldRule {
-                key: "city".into(),
-                measure: Measure::Exact,
-                weight: 0.5,
-            },
-        ],
-        neighbors: 0.0,
-        same: 0.9,
-        review: 0.75,
+        ..MatchRule::new(
+            "Person",
+            vec![
+                field("name", Measure::JaroWinkler, 2.0),
+                field("born_on", Measure::Date { days: 365.0 }, 1.0),
+                field("city", Measure::Exact, 0.5),
+            ],
+        )
     }
 }
 
@@ -151,16 +146,9 @@ fn without_indexes_the_label_is_scanned_and_neighbors_add_evidence() {
         })
         .unwrap();
     let rule = MatchRule {
-        label: "Person".into(),
-        strong_keys: Vec::new(),
-        fields: vec![FieldRule {
-            key: "name".into(),
-            measure: Measure::Exact,
-            weight: 1.0,
-        }],
         neighbors: 1.0,
-        same: 0.9,
         review: 0.5,
+        ..MatchRule::new("Person", vec![field("name", Measure::Exact, 1.0)])
     };
     let read = db.begin_read().unwrap();
     let probe = Probe {
@@ -244,4 +232,347 @@ fn pairs_for_deduplication_and_rules_are_checked() {
     db.write(|tx| tx.set_match_rule(NS, &rule())).unwrap();
     db.write(|tx| tx.drop_namespace(NS).map(|_| ())).unwrap();
     assert!(db.begin_read().unwrap().match_rules(NS).unwrap().is_empty());
+}
+
+fn fs_rule() -> MatchRule {
+    MatchRule {
+        model: Model::FellegiSunter,
+        same: 0.95,
+        review: 0.5,
+        ..MatchRule::new(
+            "Person",
+            vec![
+                field("name", Measure::JaroWinkler, 1.0),
+                field("born_on", Measure::Date { days: 365.0 }, 1.0),
+                field("city", Measure::Exact, 1.0),
+            ],
+        )
+    }
+}
+
+/// Fellegi-Sunter: each field agrees, partly agrees or disagrees, adds
+/// its bits, and the bits with the prior make the probability.
+#[test]
+fn fellegi_sunter_sums_the_evidence_of_each_field() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = people(&db);
+    db.write(|tx| {
+        tx.create_index(NS, IndexDef::fuzzy("Person", "name"))?;
+        tx.set_match_rule(NS, &fs_rule())
+    })
+    .unwrap();
+    let read = db.begin_read().unwrap();
+    assert_eq!(read.match_rules(NS).unwrap(), vec![fs_rule()]);
+    let probe = Probe {
+        label: "Person".into(),
+        props: props(json!({ "name": "Jon Smyth", "born_on": "1980-03-12", "city": "Lima" })),
+        neighbors: Vec::new(),
+    };
+    let found = read.find_matches(NS, &probe, None, 5, None).unwrap();
+    let best = &found[0];
+    assert_eq!(
+        (best.node, best.decision),
+        (ids[0], Decision::Same),
+        "{best:#?}"
+    );
+    // Five nodes: the prior is 1 in 5, two bits against; the date and
+    // the city agree (log2(0.9 / 0.01) each), the name partly agrees.
+    let bits = best.bits.unwrap();
+    let agree = (0.9f64 / 0.01).log2();
+    let partial = (0.07f64 / 0.04).log2();
+    assert!(
+        (bits - ((0.25f64).log2() + 2.0 * agree + partial)).abs() < 1e-9,
+        "{bits}"
+    );
+    assert!((best.score - 1.0 / (1.0 + (-bits).exp2())).abs() < 1e-12);
+    let levels: Vec<_> = best.fields.iter().map(|f| f.level.unwrap()).collect();
+    assert_eq!(levels, [Level::Partial, Level::Agree, Level::Agree]);
+    // Jane: the city agrees and the name partly, the date not: far less
+    // evidence, to review at most.
+    let jane = found.iter().find(|m| m.node == ids[1]).unwrap();
+    assert!(jane.bits.unwrap() < bits - 10.0, "{jane:#?}");
+    assert_ne!(jane.decision, Decision::Same, "{jane:#?}");
+    // A rule bias moves every match weight by its bits.
+    let biased = MatchRule {
+        bias: 3.0,
+        ..fs_rule()
+    };
+    let moved = read
+        .find_matches(NS, &probe, Some(&biased), 5, None)
+        .unwrap();
+    let jane_moved = moved.iter().find(|m| m.node == ids[1]).unwrap();
+    assert!((jane_moved.bits.unwrap() - jane.bits.unwrap() - 3.0).abs() < 1e-9);
+    // The weighted model gives no bits.
+    let weighted = read
+        .find_matches(NS, &probe, Some(&rule()), 1, None)
+        .unwrap();
+    assert!(weighted[0].bits.is_none() && weighted[0].fields[0].level.is_none());
+}
+
+/// A common value agreeing says less than a rare one.
+#[test]
+fn a_common_value_weighs_less_than_a_rare_one() {
+    let db = Grafeno::in_memory().unwrap();
+    db.write(|tx| {
+        for i in 0..40 {
+            let surname = if i < 30 { "Garcia" } else { "Zubizarreta" };
+            tx.create_node(
+                NS,
+                NewNode::new("Person").prop("surname", surname).prop("n", i),
+            )?;
+        }
+        tx.create_index(NS, IndexDef::new("Person", "surname"))
+            .map(|_| ())
+    })
+    .unwrap();
+    let rule = MatchRule {
+        model: Model::FellegiSunter,
+        ..MatchRule::new(
+            "Person",
+            vec![FieldRule {
+                frequency: true,
+                ..FieldRule::new("surname", Measure::Exact)
+            }],
+        )
+    };
+    let read = db.begin_read().unwrap();
+    let bits_of = |surname: &str| {
+        let probe = Probe {
+            label: "Person".into(),
+            props: props(json!({ "surname": surname })),
+            neighbors: Vec::new(),
+        };
+        let found = read.find_matches(NS, &probe, Some(&rule), 1, None).unwrap();
+        found[0].fields[0].bits.unwrap()
+    };
+    // 30 of 40 hold Garcia, 10 Zubizarreta: log2(0.9 / 0.75) and log2(0.9 / 0.25).
+    assert!((bits_of("Garcia") - (0.9f64 / 0.75).log2()).abs() < 1e-9);
+    assert!((bits_of("Zubizarreta") - (0.9f64 / 0.25).log2()).abs() < 1e-9);
+}
+
+/// Weights and biases per field: a field can weigh more than another, a
+/// bias moves its similarity (weighted) or its bits (Fellegi-Sunter), and
+/// one property can be compared by several measures.
+#[test]
+fn field_weights_and_biases() {
+    let db = Grafeno::in_memory().unwrap();
+    let id = db
+        .write(|tx| {
+            tx.create_node(
+                NS,
+                NewNode::new("Person")
+                    .prop("name", "Maria")
+                    .prop("surname", "Vasquez"),
+            )
+        })
+        .unwrap();
+    let read = db.begin_read().unwrap();
+    let probe = Probe {
+        label: "Person".into(),
+        props: props(json!({ "name": "Maria", "surname": "Bazquez" })),
+        neighbors: Vec::new(),
+    };
+    let score_with = |rule: &MatchRule| {
+        let found = read.find_matches(NS, &probe, Some(rule), 1, None).unwrap();
+        assert_eq!(found[0].node, id);
+        found[0].clone()
+    };
+    let even = score_with(&MatchRule::new(
+        "Person",
+        vec![
+            field("name", Measure::Exact, 1.0),
+            field("surname", Measure::Exact, 1.0),
+        ],
+    ));
+    assert!((even.score - 0.5).abs() < 1e-12);
+    // The name weighs three times the surname.
+    let name_first = score_with(&MatchRule::new(
+        "Person",
+        vec![
+            field("name", Measure::Exact, 3.0),
+            field("surname", Measure::Exact, 1.0),
+        ],
+    ));
+    assert!((name_first.score - 0.75).abs() < 1e-12);
+    // The surname also by its Spanish sound (b and v sound alike), with
+    // a bias that lowers what the sound alone can say.
+    let by_sound = score_with(&MatchRule::new(
+        "Person",
+        vec![
+            field("name", Measure::Exact, 1.0),
+            field("surname", Measure::Exact, 1.0),
+            FieldRule {
+                bias: -0.25,
+                ..FieldRule::new("surname", Measure::PhoneticEs)
+            },
+        ],
+    ));
+    assert!(
+        (by_sound.score - (1.0 + 0.0 + 0.75) / 3.0).abs() < 1e-12,
+        "{by_sound:#?}"
+    );
+    assert_eq!(by_sound.fields.len(), 3);
+    // Fellegi-Sunter: a field's weight multiplies its bits, its bias adds.
+    let fs = |weight: f64, bias: f64| MatchRule {
+        model: Model::FellegiSunter,
+        prior: Some(0.5),
+        ..MatchRule::new(
+            "Person",
+            vec![FieldRule {
+                weight,
+                bias,
+                ..FieldRule::new("name", Measure::Exact)
+            }],
+        )
+    };
+    let agree = (0.9f64 / 0.01).log2();
+    assert!((score_with(&fs(1.0, 0.0)).bits.unwrap() - agree).abs() < 1e-9);
+    assert!((score_with(&fs(2.0, 0.0)).bits.unwrap() - 2.0 * agree).abs() < 1e-9);
+    assert!((score_with(&fs(1.0, -1.5)).bits.unwrap() - (agree - 1.5)).abs() < 1e-9);
+    // Bad values are refused.
+    let bad_m = MatchRule {
+        fields: vec![FieldRule {
+            m: Some([0.9, 0.1, 0.0]),
+            ..FieldRule::new("name", Measure::Exact)
+        }],
+        ..fs(1.0, 0.0)
+    };
+    assert!(db.write(|tx| tx.set_match_rule(NS, &bad_m)).is_err());
+    let bad_levels = MatchRule {
+        fields: vec![FieldRule {
+            agree: Some(0.5),
+            partial: Some(0.8),
+            ..FieldRule::new("name", Measure::Exact)
+        }],
+        ..fs(1.0, 0.0)
+    };
+    assert!(db.write(|tx| tx.set_match_rule(NS, &bad_levels)).is_err());
+    let bad_prior = MatchRule {
+        prior: Some(1.0),
+        ..fs(1.0, 0.0)
+    };
+    assert!(db.write(|tx| tx.set_match_rule(NS, &bad_prior)).is_err());
+}
+
+/// Training finds u from random pairs and m from the pairs a search finds;
+/// the trained rule tells duplicates from namesakes.
+#[test]
+fn training_learns_m_and_u_from_the_data() {
+    let db = Grafeno::in_memory().unwrap();
+    let names = [
+        "Ana", "Luis", "Rosa", "Jorge", "Elena", "Pablo", "Carmen", "Diego", "Lucia", "Mateo",
+    ];
+    let surnames = [
+        "Garcia", "Lopez", "Torres", "Ramirez", "Flores", "Vargas", "Castro", "Rojas", "Mendoza",
+        "Quispe", "Huaman", "Salazar",
+    ];
+    let mut duplicates = Vec::new();
+    db.write(|tx| {
+        for i in 0..400usize {
+            let name = format!("{} {}", names[i % 10], surnames[(i / 10) % 12]);
+            // Birth dates spread at random.
+            let h = (i as u64).wrapping_mul(2_654_435_761) % 1_000_003;
+            let born = format!(
+                "{}-{:02}-{:02}",
+                1930 + h % 80,
+                1 + (h / 80) % 12,
+                1 + (h / 960) % 28
+            );
+            let city = ["Lima", "Quito", "Cusco", "Piura"][i % 4];
+            let id = tx.create_node(
+                NS,
+                NewNode::new("Person")
+                    .prop("name", name.as_str())
+                    .prop("born_on", born.as_str())
+                    .prop("city", city),
+            )?;
+            // One in ten has a second record with a typo.
+            if i % 10 == 3 {
+                let typo = name.replacen('a', "e", 1);
+                let copy = tx.create_node(
+                    NS,
+                    NewNode::new("Person")
+                        .prop("name", typo.as_str())
+                        .prop("born_on", born.as_str())
+                        .prop("city", city),
+                )?;
+                duplicates.push((id, copy));
+            }
+        }
+        tx.create_index(NS, IndexDef::fuzzy("Person", "name"))?;
+        tx.create_index(NS, IndexDef::new("Person", "born_on"))?;
+        tx.set_match_rule(NS, &fs_rule())
+    })
+    .unwrap();
+    let report = db
+        .begin_read()
+        .unwrap()
+        .train_match_rule(
+            NS,
+            "Person",
+            &MatchTraining {
+                sample: 200,
+                random_pairs: 5_000,
+                ..MatchTraining::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.rule.model, Model::FellegiSunter);
+    assert_eq!(report.random_pairs, 5_000);
+    assert!(
+        report.candidate_pairs > 0 && report.matches > 0.0,
+        "{report:#?}"
+    );
+    for field in &report.rule.fields {
+        let (m, u) = (field.m.unwrap(), field.u.unwrap());
+        assert!(
+            m[0] > u[0],
+            "{}: agreeing is likelier between duplicates",
+            field.key
+        );
+    }
+    // Birth dates of random pairs rarely agree; cities do one time in four.
+    let u_of = |key: &str| {
+        report
+            .rule
+            .fields
+            .iter()
+            .find(|f| f.key == key)
+            .unwrap()
+            .u
+            .unwrap()[0]
+    };
+    assert!(
+        u_of("born_on") < 0.05 && (u_of("city") - 0.25).abs() < 0.05,
+        "{report:#?}"
+    );
+    // The same seed trains the same rule.
+    let again = db
+        .begin_read()
+        .unwrap()
+        .train_match_rule(
+            NS,
+            "Person",
+            &MatchTraining {
+                sample: 200,
+                random_pairs: 5_000,
+                ..MatchTraining::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(again.rule, report.rule);
+    // Stored, it finds every duplicate first.
+    db.write(|tx| tx.set_match_rule(NS, &report.rule)).unwrap();
+    let read = db.begin_read().unwrap();
+    for (original, copy) in duplicates {
+        let node = read.node(NS, copy).unwrap().unwrap();
+        let probe = Probe {
+            label: "Person".into(),
+            props: node.props.clone(),
+            neighbors: Vec::new(),
+        };
+        let found = read.find_matches(NS, &probe, None, 3, Some(copy)).unwrap();
+        assert_eq!(found[0].node, original, "{:#?}", found[0]);
+        assert_ne!(found[0].decision, Decision::Different, "{:#?}", found[0]);
+    }
 }

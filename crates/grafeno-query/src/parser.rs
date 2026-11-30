@@ -4,6 +4,7 @@ use grafeno::Direction;
 
 use crate::QueryError;
 use crate::access::{Access, Target, UserSet};
+use crate::ast::MatchRuleOp;
 use crate::ast::{
     BinOp, Clause, EventsOp, Expr, HyperPattern, Key, MapItem, Member, Mode, NamespaceOp,
     NodePattern, Pattern, PatternKind, ProcedureCall, Projection, Quantifier, Query, RelPattern,
@@ -558,6 +559,72 @@ impl Parser<'_> {
         }
     }
 
+    /// `SHOW MATCH RULES`, `CREATE [OR REPLACE] MATCH RULE FOR :Label
+    /// {…}`, `DROP MATCH RULE FOR :Label [IF EXISTS]` and `TRAIN MATCH RULE
+    /// FOR :Label [{…}]`, if one starts here. The rule and the options are
+    /// a map literal or a parameter.
+    fn match_rule_statement(&mut self) -> Result<Option<MatchRuleOp>, QueryError> {
+        let rule_at = |parser: &Self, at: usize| {
+            parser.keyword_at(at, "MATCH") && parser.keyword_at(at + 1, "RULE")
+        };
+        if self.at_keyword("SHOW") && self.keyword_at(1, "MATCH") && self.keyword_at(2, "RULES") {
+            self.position += 3;
+            return Ok(Some(MatchRuleOp::Show));
+        }
+        let (word, replace) = if self.at_keyword("CREATE") && rule_at(self, 1) {
+            ("CREATE", false)
+        } else if self.at_keyword("CREATE")
+            && self.keyword_at(1, "OR")
+            && self.keyword_at(2, "REPLACE")
+            && rule_at(self, 3)
+        {
+            self.position += 2;
+            ("CREATE", true)
+        } else if self.at_keyword("DROP") && rule_at(self, 1) {
+            ("DROP", false)
+        } else if self.at_keyword("TRAIN") && rule_at(self, 1) {
+            ("TRAIN", false)
+        } else {
+            return Ok(None);
+        };
+        self.position += 3;
+        self.expect_keyword("FOR")?;
+        self.expect(Token::Colon, "`:Label`")?;
+        let label = self.ident("a label")?;
+        let map = |parser: &mut Self| -> Result<Option<Expr>, QueryError> {
+            if parser.peek() == &Token::LBrace || matches!(parser.peek(), Token::Param(_)) {
+                parser.expr().map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(Some(match word {
+            "CREATE" => {
+                let Some(rule) = map(self)? else {
+                    return Err(self.unexpected(
+                        "the rule: a map such as {fields: [{key: 'name', measure: 'jaro_winkler'}]} or a parameter",
+                    ));
+                };
+                MatchRuleOp::Create {
+                    label,
+                    replace,
+                    rule,
+                }
+            }
+            "DROP" => {
+                let if_exists = self.at_keyword("IF") && self.keyword_at(1, "EXISTS");
+                if if_exists {
+                    self.position += 2;
+                }
+                MatchRuleOp::Drop { label, if_exists }
+            }
+            _ => MatchRuleOp::Train {
+                label,
+                options: map(self)?,
+            },
+        }))
+    }
+
     /// `SHOW SETTINGS`, `ALTER SERVER SET key = value` and `ALTER SERVER
     /// RESET key`, if one starts here. A key is a name or a section and a
     /// name (`maintenance.window`); a value is a literal (a map sets a
@@ -845,6 +912,9 @@ impl Parser<'_> {
         };
         if let Some(schema) = self.server_statement()? {
             return Ok(Some(schema));
+        }
+        if let Some(op) = self.match_rule_statement()? {
+            return Ok(Some(Schema::MatchRule(op)));
         }
         if let Some(op) = self.events_statement()? {
             return Ok(Some(Schema::Events(op)));

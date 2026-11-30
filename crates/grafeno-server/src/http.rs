@@ -919,6 +919,7 @@ pub fn router_with(state: AppState, options: &Options) -> Router {
             "/{ns}/match-rules/{label}",
             axum::routing::put(set_match_rule).delete(delete_match_rule),
         )
+        .route("/{ns}/match-rules/{label}/train", post(train_match_rule))
         .route("/{ns}/merge", post(merge))
         .route("/{ns}/merges", get(merges))
         .route("/{ns}/merges/{id}/undo", post(undo_merge))
@@ -5562,6 +5563,38 @@ async fn set_match_rule(
     let stored = rule.clone();
     write(&state, move |tx| tx.set_match_rule(&ns, &rule)).await?;
     Ok(Json(stored))
+}
+
+/// Trains the match rule of a label for the `fellegi_sunter` model on a
+/// read snapshot, and stores it unless `save` is false; writes go on
+/// meanwhile.
+async fn train_match_rule(
+    State(state): State<AppState>,
+    Path((ns, label)): Path<(String, String)>,
+    body: Option<axum::Json<Value>>,
+) -> ApiResult<Json<grafeno::MatchTrainingReport>> {
+    whole_namespace(&ns, "training a match rule")?;
+    let mut options = body
+        .map(|axum::Json(v)| v)
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    let save = match options.as_object_mut().and_then(|o| o.remove("save")) {
+        None => true,
+        Some(Value::Bool(save)) => save,
+        Some(_) => return Err(ApiError::bad_request("save is true or false")),
+    };
+    let training: grafeno::MatchTraining =
+        serde_json::from_value(options).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let (train_ns, train_label) = (ns.clone(), label.clone());
+    let report = blocking(&state, move |db| {
+        db.begin_read()?
+            .train_match_rule(&train_ns, &train_label, &training)
+    })
+    .await?;
+    if save {
+        let rule = report.rule.clone();
+        write(&state, move |tx| tx.set_match_rule(&ns, &rule)).await?;
+    }
+    Ok(Json(report))
 }
 
 async fn delete_match_rule(

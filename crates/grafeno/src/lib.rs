@@ -112,7 +112,11 @@ pub use planstats::{
     planner_stats_in_background,
 };
 pub use replication::{Bulk, ENTRY_FORMAT, Entry, FENCE, LogPosition, Op};
-pub use resolve::{Decision, FieldRule, FieldScore, Match, MatchRule, Probe, SCAN_LIMIT, score};
+pub use resolve::{
+    AGREE, DEFAULT_M, DEFAULT_U, Decision, FieldRule, FieldScore, Level, Match, MatchRule,
+    MatchTraining, MatchTrainingReport, Model, PARTIAL, Probe, SCAN_LIMIT, ScoreContext, score,
+    score_in,
+};
 pub use rights::{
     Act, Applies, BUILT_IN_ROLES, Condition, Holder, Object, PUBLIC, Policy, PolicyValue,
     Privilege, Revoke, Rights, RoleDef, check_role_name, level_actions, level_name, level_of,
